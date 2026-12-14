@@ -1,0 +1,676 @@
+import {
+  ArrowDownLeft,
+  ArrowUpRight,
+  CalendarClock,
+  Camera,
+  CreditCard,
+  Landmark,
+  TrendingUp,
+  Wallet,
+} from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Area,
+  AreaChart,
+  CartesianGrid,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import type { FinanceStore } from '../hooks/useFinanceStore';
+import {
+  formatCompactMoney,
+  formatMoney,
+  formatPercent,
+  formatShortDate,
+  type DisplayCurrency,
+} from '../utils/format';
+import { getTodayIsoDate } from '../utils/loanCalc';
+import { daysBetweenIsoDates } from '../utils/portfolioCalc';
+
+export interface OverviewPageProps {
+  store: FinanceStore;
+  displayCurrency: DisplayCurrency;
+}
+
+interface UpcomingEvent {
+  id: string;
+  date: string;
+  daysUntil: number;
+  kind: 'OVDP_COUPON' | 'OVDP_REDEMPTION' | 'LOAN_PAYMENT';
+  title: string;
+  subtitle: string;
+  direction: 'inflow' | 'outflow';
+  amountUah: number;
+  amountUsd: number;
+}
+
+export function OverviewPage({ store, displayCurrency }: OverviewPageProps) {
+  const {
+    isLoading,
+    activeRates,
+    netWorthSummary,
+    cashSummary,
+    stockSummary,
+    ovdpSummary,
+    loanSummaries,
+    netWorthSnapshots,
+    recordTodayNetWorthSnapshot,
+  } = store;
+
+  const [isSnapshotting, setIsSnapshotting] = useState(false);
+  const [snapshotNotice, setSnapshotNotice] = useState<string | null>(null);
+  const autoSnapshotCheckedRef = useRef(false);
+
+  const today = useMemo(() => getTodayIsoDate(), []);
+
+  // Auto-snapshot on the 1st of the month if not yet captured today and data exists
+  useEffect(() => {
+    if (isLoading || autoSnapshotCheckedRef.current) {
+      return;
+    }
+    autoSnapshotCheckedRef.current = true;
+
+    if (!today.endsWith('-01')) {
+      return;
+    }
+    const hasTodaySnapshot = netWorthSnapshots.some((s) => s.date === today);
+    const hasAnyData =
+      netWorthSummary.totalAssetsUah > 0 || netWorthSummary.totalDebtUah > 0;
+
+    if (!hasTodaySnapshot && hasAnyData) {
+      void recordTodayNetWorthSnapshot();
+    }
+  }, [
+    isLoading,
+    today,
+    netWorthSnapshots,
+    netWorthSummary.totalAssetsUah,
+    netWorthSummary.totalDebtUah,
+    recordTodayNetWorthSnapshot,
+  ]);
+
+  const handleManualSnapshot = async () => {
+    setIsSnapshotting(true);
+    setSnapshotNotice(null);
+    try {
+      await recordTodayNetWorthSnapshot();
+      setSnapshotNotice(`Знімок за ${formatShortDate(today)} збережено`);
+    } finally {
+      setIsSnapshotting(false);
+    }
+  };
+
+  const pickVal = (uah: number, usd: number) =>
+    displayCurrency === 'UAH' ? uah : usd;
+
+  const secondaryCurrency: DisplayCurrency =
+    displayCurrency === 'UAH' ? 'USD' : 'UAH';
+
+  const heroPrimary = pickVal(
+    netWorthSummary.netWorthUah,
+    netWorthSummary.netWorthUsd,
+  );
+  const heroSecondary =
+    displayCurrency === 'UAH'
+      ? netWorthSummary.netWorthUsd
+      : netWorthSummary.netWorthUah;
+
+  const totalCombined =
+    netWorthSummary.totalAssetsUah + netWorthSummary.totalDebtUah;
+  const assetsSharePct =
+    totalCombined > 0
+      ? (netWorthSummary.totalAssetsUah / totalCombined) * 100
+      : 100;
+  const debtSharePct = totalCombined > 0 ? 100 - assetsSharePct : 0;
+
+  // Overall loan progress across active loans
+  const loanProgress = useMemo(() => {
+    const activeLoans = loanSummaries.filter((s) => s.loan.isActive);
+    const totalPrincipal = activeLoans.reduce(
+      (sum, s) => sum + s.loan.principalUah,
+      0,
+    );
+    const paidPrincipal = activeLoans.reduce(
+      (sum, s) => sum + s.paidPrincipalUah,
+      0,
+    );
+    const remainingPrincipal = activeLoans.reduce(
+      (sum, s) => sum + s.remainingPrincipalUah,
+      0,
+    );
+    const pct = totalPrincipal > 0 ? (paidPrincipal / totalPrincipal) * 100 : 0;
+    return {
+      activeCount: activeLoans.length,
+      totalPrincipal,
+      paidPrincipal,
+      remainingPrincipal,
+      remainingUsd:
+        activeRates.usdUah > 0 ? remainingPrincipal / activeRates.usdUah : 0,
+      pct,
+    };
+  }, [loanSummaries, activeRates.usdUah]);
+
+  // Merged 60-day upcoming events (loan payments + OVDP coupons/redemptions)
+  const upcoming = useMemo(() => {
+    const events: UpcomingEvent[] = [];
+
+    for (const payout of ovdpSummary.payouts) {
+      if (payout.isPaid || payout.amountUah <= 0) {
+        continue;
+      }
+      const daysUntil = daysBetweenIsoDates(today, payout.date);
+      if (daysUntil < 0 || daysUntil > 60) {
+        continue;
+      }
+      events.push({
+        id: `ovdp-${payout.key}`,
+        date: payout.date,
+        daysUntil,
+        kind: payout.type === 'REDEMPTION' ? 'OVDP_REDEMPTION' : 'OVDP_COUPON',
+        title:
+          payout.type === 'REDEMPTION'
+            ? `Погашення ОВДП ${payout.isin}`
+            : `Купон ОВДП ${payout.isin}`,
+        subtitle: `${payout.eligibleQty} шт.`,
+        direction: 'inflow',
+        amountUah: payout.amountUah,
+        amountUsd: payout.amountUsd,
+      });
+    }
+
+    for (const summary of loanSummaries) {
+      if (!summary.loan.isActive) {
+        continue;
+      }
+      for (const row of summary.rows) {
+        if (row.payment.isPaid) {
+          continue;
+        }
+        const daysUntil = daysBetweenIsoDates(today, row.payment.dueDate);
+        if (daysUntil < 0 || daysUntil > 60) {
+          continue;
+        }
+        events.push({
+          id: `loan-${row.payment.id}`,
+          date: row.payment.dueDate,
+          daysUntil,
+          kind: 'LOAN_PAYMENT',
+          title: summary.loan.name,
+          subtitle: `Платіж №${row.payment.paymentNumber}`,
+          direction: 'outflow',
+          amountUah: row.payment.totalPaymentUah,
+          amountUsd: row.appliedUsdEquivalent,
+        });
+      }
+    }
+
+    events.sort(
+      (a, b) => a.date.localeCompare(b.date) || a.title.localeCompare(b.title),
+    );
+
+    const inflowUah = events
+      .filter((e) => e.direction === 'inflow')
+      .reduce((sum, e) => sum + e.amountUah, 0);
+    const inflowUsd = events
+      .filter((e) => e.direction === 'inflow')
+      .reduce((sum, e) => sum + e.amountUsd, 0);
+    const outflowUah = events
+      .filter((e) => e.direction === 'outflow')
+      .reduce((sum, e) => sum + e.amountUah, 0);
+    const outflowUsd = events
+      .filter((e) => e.direction === 'outflow')
+      .reduce((sum, e) => sum + e.amountUsd, 0);
+
+    return {
+      events,
+      inflowUah,
+      inflowUsd,
+      outflowUah,
+      outflowUsd,
+      netUah: inflowUah - outflowUah,
+      netUsd: inflowUsd - outflowUsd,
+    };
+  }, [ovdpSummary.payouts, loanSummaries, today]);
+
+  // Chart data from Net Worth snapshots
+  const chartData = useMemo(() => {
+    return netWorthSnapshots.map((s) => ({
+      date: s.date,
+      label: formatShortDate(s.date),
+      netWorth: displayCurrency === 'UAH' ? s.netWorthUah : s.netWorthUsd,
+      assets:
+        displayCurrency === 'UAH'
+          ? s.cashUah + s.ovdpUah + s.stocksUsd * s.usdRate
+          : s.cashUsd + s.stocksUsd + (s.usdRate > 0 ? s.ovdpUah / s.usdRate : 0),
+      debt:
+        displayCurrency === 'UAH'
+          ? s.debtUah
+          : s.usdRate > 0
+            ? s.debtUah / s.usdRate
+            : 0,
+    }));
+  }, [netWorthSnapshots, displayCurrency]);
+
+  const netFlowValue = pickVal(upcoming.netUah, upcoming.netUsd);
+
+  return (
+    <div className="space-y-5">
+      {/* Hero Net Worth Card */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+          <div>
+            <div className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              Чистий капітал (Net Worth)
+            </div>
+            <div
+              className={`mt-1.5 text-3xl font-bold tracking-tight sm:text-4xl tabular-nums ${
+                heroPrimary >= 0
+                  ? 'text-slate-900 dark:text-white'
+                  : 'text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              {formatMoney(heroPrimary, displayCurrency)}
+            </div>
+            <div className="mt-1 text-sm font-medium text-slate-500 dark:text-slate-400 tabular-nums">
+              ≈ {formatMoney(heroSecondary, secondaryCurrency)}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 sm:min-w-[280px]">
+            <div className="rounded-xl bg-emerald-500/10 px-3.5 py-2.5 dark:bg-emerald-500/15">
+              <div className="text-xs font-medium text-emerald-700 dark:text-emerald-300">
+                Активи
+              </div>
+              <div className="mt-0.5 text-base font-bold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                {formatMoney(
+                  pickVal(
+                    netWorthSummary.totalAssetsUah,
+                    netWorthSummary.totalAssetsUsd,
+                  ),
+                  displayCurrency,
+                )}
+              </div>
+            </div>
+            <div className="rounded-xl bg-rose-500/10 px-3.5 py-2.5 dark:bg-rose-500/15">
+              <div className="text-xs font-medium text-rose-700 dark:text-rose-300">
+                Зобов’язання
+              </div>
+              <div className="mt-0.5 text-base font-bold text-rose-700 dark:text-rose-300 tabular-nums">
+                {formatMoney(
+                  pickVal(
+                    netWorthSummary.totalDebtUah,
+                    netWorthSummary.totalDebtUsd,
+                  ),
+                  displayCurrency,
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Assets vs Liabilities Stacked Bar */}
+        <div className="mt-5">
+          <div className="mb-1.5 flex items-center justify-between text-xs font-medium text-slate-600 dark:text-slate-400 tabular-nums">
+            <span>Активи: {formatPercent(assetsSharePct, 1)}</span>
+            <span>Борги: {formatPercent(debtSharePct, 1)}</span>
+          </div>
+          <div className="flex h-3 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+            <div
+              className="h-full bg-emerald-500 transition-all duration-300"
+              style={{ width: `${Math.min(100, Math.max(0, assetsSharePct))}%` }}
+            />
+            <div
+              className="h-full bg-rose-500 transition-all duration-300"
+              style={{ width: `${Math.min(100, Math.max(0, debtSharePct))}%` }}
+            />
+          </div>
+        </div>
+      </section>
+
+      {/* 4 Mini-Cards: Готівка, ОВДП, Акції, Кредити */}
+      <section className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
+        {/* Готівка */}
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+              Готівка
+            </span>
+            <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/12 text-emerald-600 dark:text-emerald-400">
+              <Wallet className="h-4 w-4" />
+            </span>
+          </div>
+          <div className="mt-2 text-xl font-bold text-slate-900 dark:text-white tabular-nums">
+            {formatMoney(
+              pickVal(netWorthSummary.cashUah, netWorthSummary.cashUsd),
+              displayCurrency,
+            )}
+          </div>
+          <div className="mt-1.5 flex flex-wrap gap-x-2.5 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+            <span>{formatMoney(cashSummary.balances.USD, 'USD', 0)}</span>
+            <span>{formatMoney(cashSummary.balances.EUR, 'EUR', 0)}</span>
+            {cashSummary.balances.UAH !== 0 && (
+              <span>{formatMoney(cashSummary.balances.UAH, 'UAH', 0)}</span>
+            )}
+          </div>
+        </div>
+
+        {/* ОВДП */}
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+              ОВДП
+            </span>
+            <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/12 text-emerald-600 dark:text-emerald-400">
+              <Landmark className="h-4 w-4" />
+            </span>
+          </div>
+          <div className="mt-2 text-xl font-bold text-slate-900 dark:text-white tabular-nums">
+            {formatMoney(
+              pickVal(netWorthSummary.ovdpUah, netWorthSummary.ovdpUsd),
+              displayCurrency,
+            )}
+          </div>
+          <div className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+            {ovdpSummary.goalProgress.goalUah > 0 ? (
+              <span>
+                Ціль:{' '}
+                <strong className="text-emerald-600 dark:text-emerald-400">
+                  {formatPercent(ovdpSummary.goalProgress.progressPct, 1)}
+                </strong>
+              </span>
+            ) : (
+              <span>
+                Дохідність:{' '}
+                <strong className="text-emerald-600 dark:text-emerald-400">
+                  {formatPercent(ovdpSummary.simpleAnnualYieldUah, 2)}
+                </strong>
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Акції / ETF */}
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+              Акції / ETF
+            </span>
+            <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/12 text-emerald-600 dark:text-emerald-400">
+              <TrendingUp className="h-4 w-4" />
+            </span>
+          </div>
+          <div className="mt-2 text-xl font-bold text-slate-900 dark:text-white tabular-nums">
+            {formatMoney(
+              pickVal(netWorthSummary.stocksUah, netWorthSummary.stocksUsd),
+              displayCurrency,
+            )}
+          </div>
+          <div className="mt-1.5 text-xs tabular-nums">
+            <span
+              className={
+                stockSummary.totalUnrealizedPnlUsd >= 0
+                  ? 'font-medium text-emerald-600 dark:text-emerald-400'
+                  : 'font-medium text-rose-600 dark:text-rose-400'
+              }
+            >
+              {formatMoney(stockSummary.totalUnrealizedPnlUsd, 'USD', 2, true)} (
+              {formatPercent(stockSummary.totalPnlPct, 1, true)})
+            </span>
+          </div>
+        </div>
+
+        {/* Прогрес по кредитах */}
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+              Кредити ({loanProgress.activeCount})
+            </span>
+            <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-rose-500/12 text-rose-600 dark:text-rose-400">
+              <CreditCard className="h-4 w-4" />
+            </span>
+          </div>
+          <div className="mt-2 text-xl font-bold text-rose-600 dark:text-rose-400 tabular-nums">
+            {formatMoney(
+              pickVal(loanProgress.remainingPrincipal, loanProgress.remainingUsd),
+              displayCurrency,
+            )}
+          </div>
+          <div className="mt-2">
+            <div className="mb-1 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+              <span>Погашено тіла</span>
+              <span>{formatPercent(loanProgress.pct, 1)}</span>
+            </div>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+              <div
+                className="h-full rounded-full bg-emerald-500 transition-all"
+                style={{ width: `${Math.min(100, Math.max(0, loanProgress.pct))}%` }}
+              />
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Two-column section: 60-day Upcoming Events & Net Worth History */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+        {/* 60-day Upcoming Events */}
+        <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs lg:col-span-5 dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <CalendarClock className="h-5 w-5 text-amber-500" />
+              <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                Найближчі події (60 днів)
+              </h2>
+            </div>
+            <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300 tabular-nums">
+              {upcoming.events.length}
+            </span>
+          </div>
+
+          {/* Net Cash Flow Summary Bar */}
+          <div className="mt-4 grid grid-cols-3 gap-2 rounded-xl bg-slate-50 p-3 dark:bg-slate-800/60">
+            <div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                Надходження
+              </div>
+              <div className="mt-0.5 text-xs font-semibold text-emerald-600 dark:text-emerald-400 tabular-nums">
+                {formatMoney(
+                  pickVal(upcoming.inflowUah, upcoming.inflowUsd),
+                  displayCurrency,
+                  0,
+                  true,
+                )}
+              </div>
+            </div>
+            <div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                Витрати
+              </div>
+              <div className="mt-0.5 text-xs font-semibold text-rose-600 dark:text-rose-400 tabular-nums">
+                {formatMoney(
+                  -pickVal(upcoming.outflowUah, upcoming.outflowUsd),
+                  displayCurrency,
+                  0,
+                )}
+              </div>
+            </div>
+            <div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                Чистий потік
+              </div>
+              <div
+                className={`mt-0.5 text-xs font-bold tabular-nums ${
+                  netFlowValue >= 0
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-rose-600 dark:text-rose-400'
+                }`}
+              >
+                {formatMoney(netFlowValue, displayCurrency, 0, true)}
+              </div>
+            </div>
+          </div>
+
+          {/* Events List */}
+          {upcoming.events.length === 0 ? (
+            <div className="mt-6 rounded-xl border border-dashed border-slate-200 p-6 text-center text-sm text-slate-500 dark:border-slate-800 dark:text-slate-400">
+              Запланованих платежів або виплат ОВДП у найближчі 60 днів немає.
+            </div>
+          ) : (
+            <ul className="mt-4 max-h-[340px] divide-y divide-slate-100 overflow-y-auto pr-1 dark:divide-slate-800">
+              {upcoming.events.map((ev) => {
+                const isInflow = ev.direction === 'inflow';
+                const val = pickVal(ev.amountUah, ev.amountUsd);
+                return (
+                  <li
+                    key={ev.id}
+                    className="flex items-center justify-between gap-3 py-2.5"
+                  >
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <div
+                        className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ${
+                          isInflow
+                            ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
+                            : 'bg-rose-500/12 text-rose-600 dark:text-rose-400'
+                        }`}
+                      >
+                        {isInflow ? (
+                          <ArrowDownLeft className="h-4 w-4" />
+                        ) : (
+                          <ArrowUpRight className="h-4 w-4" />
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="truncate text-sm font-medium text-slate-900 dark:text-slate-100">
+                          {ev.title}
+                        </div>
+                        <div className="text-xs text-slate-500 dark:text-slate-400">
+                          {formatShortDate(ev.date)} ·{' '}
+                          {ev.daysUntil === 0
+                            ? 'сьогодні'
+                            : `через ${ev.daysUntil} дн.`}{' '}
+                          · {ev.subtitle}
+                        </div>
+                      </div>
+                    </div>
+                    <div
+                      className={`shrink-0 text-sm font-semibold tabular-nums ${
+                        isInflow
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-rose-600 dark:text-rose-400'
+                      }`}
+                    >
+                      {formatMoney(
+                        isInflow ? val : -val,
+                        displayCurrency,
+                        0,
+                        isInflow,
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </section>
+
+        {/* Net Worth Snapshots Chart */}
+        <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs lg:col-span-7 dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                Динаміка чистого капіталу
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Автоматичний знімок 1-го числа кожного місяця
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={isSnapshotting}
+              onClick={() => void handleManualSnapshot()}
+              className="inline-flex min-h-[40px] items-center gap-2 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-60"
+            >
+              <Camera className="h-4 w-4" />
+              <span>{isSnapshotting ? 'Збереження…' : 'Зробити знімок'}</span>
+            </button>
+          </div>
+
+          {snapshotNotice && (
+            <div className="mt-3 rounded-lg bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+              {snapshotNotice}
+            </div>
+          )}
+
+          {chartData.length === 0 ? (
+            <div className="mt-6 flex h-[280px] flex-col items-center justify-center rounded-xl border border-dashed border-slate-200 p-6 text-center dark:border-slate-800">
+              <p className="text-sm font-medium text-slate-600 dark:text-slate-300">
+                Історія знімків ще порожня
+              </p>
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                Натисніть «Зробити знімок», щоб зафіксувати поточний капітал на графіку.
+              </p>
+            </div>
+          ) : (
+            <div className="mt-4 h-[290px] w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <AreaChart
+                  data={chartData}
+                  margin={{ top: 10, right: 12, left: 0, bottom: 0 }}
+                >
+                  <defs>
+                    <linearGradient id="nwGradient" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#10b981" stopOpacity={0.35} />
+                      <stop offset="95%" stopColor="#10b981" stopOpacity={0.0} />
+                    </linearGradient>
+                  </defs>
+                  <CartesianGrid
+                    strokeDasharray="3 3"
+                    stroke="rgba(148,163,184,0.2)"
+                  />
+                  <XAxis
+                    dataKey="label"
+                    tick={{ fontSize: 11, fill: '#94a3b8' }}
+                    tickLine={false}
+                    axisLine={false}
+                  />
+                  <YAxis
+                    tick={{ fontSize: 11, fill: '#94a3b8' }}
+                    tickLine={false}
+                    axisLine={false}
+                    width={76}
+                    tickFormatter={(v: number) =>
+                      formatCompactMoney(v, displayCurrency)
+                    }
+                  />
+                  <Tooltip
+                    formatter={(value) => [
+                      formatMoney(Number(value ?? 0), displayCurrency),
+                      'Чистий капітал',
+                    ]}
+                    contentStyle={{
+                      backgroundColor: 'rgba(15, 23, 42, 0.94)',
+                      border: '1px solid rgba(51, 65, 85, 0.8)',
+                      borderRadius: '12px',
+                      color: '#f8fafc',
+                      fontSize: '12px',
+                    }}
+                  />
+                  <Area
+                    type="monotone"
+                    dataKey="netWorth"
+                    stroke="#10b981"
+                    strokeWidth={2.5}
+                    fill="url(#nwGradient)"
+                    dot={{ r: 3, fill: '#10b981' }}
+                    activeDot={{ r: 5 }}
+                  />
+                </AreaChart>
+              </ResponsiveContainer>
+            </div>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}

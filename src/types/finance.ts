@@ -1,0 +1,149 @@
+export type CurrencyCode = 'USD' | 'EUR' | 'UAH';
+
+export type FxSource = 'NBU' | 'PRIVAT' | 'MONO' | 'MANUAL';
+
+export type OvdpPayoutType = 'COUPON' | 'REDEMPTION';
+
+export type OvdpPayoutKey = `${string}_${string}`;
+
+export type LoanType = 'AUTO' | 'MORTGAGE';
+
+export interface FxRates {
+  usdUah: number;
+  eurUah: number;
+}
+
+export interface FxTransaction {
+  id: string;
+  date: string; // ISO YYYY-MM-DD
+  currency: CurrencyCode;
+  amount: number; // positive = inflow/buy, negative = outflow/sell
+  rateUah: number; // UAH per 1 unit of currency (1 for UAH)
+  comment: string;
+}
+
+export interface StockTransaction {
+  id: string;
+  date: string; // ISO YYYY-MM-DD
+  ticker: string;
+  exchange?: string;
+  shares: number; // positive = buy, negative = sell
+  priceUsd: number;
+  feeUsd: number;
+  comment: string;
+}
+
+export interface OvdpScheduleItem {
+  date: string; // ISO YYYY-MM-DD
+  type: OvdpPayoutType;
+}
+
+export interface OvdpIssue {
+  isin: string;
+  nominalUah: number;
+  couponUah: number;
+  redemptionUah: number;
+  maturityDate: string; // ISO YYYY-MM-DD
+  schedule: OvdpScheduleItem[];
+}
+
+export interface OvdpPurchase {
+  id: string;
+  purchaseDate: string; // ISO YYYY-MM-DD
+  isin: string;
+  isReinvestment: boolean;
+  priceUah: number;
+  quantity: number;
+  usdRateAtPurchase: number;
+}
+
+export interface OvdpPayoutOverride {
+  key: OvdpPayoutKey; // "${isin}_${date}"
+  actualUsdRate?: number;
+  receivedConfirmed?: boolean;
+  qtyOverride?: number;
+}
+
+export interface Loan {
+  id: string;
+  name: string;
+  type: LoanType;
+  contractNumber: string;
+  contractDate: string; // ISO YYYY-MM-DD
+  totalAssetCostUah: number;
+  downPaymentUah: number;
+  principalUah: number;
+  baseUsdRate: number;
+  rateInitialPct: number;
+  rateStepUpPct?: number;
+  rateStepUpDate?: string; // ISO YYYY-MM-DD
+  isActive: boolean;
+}
+
+export interface LoanPayment {
+  id: string;
+  loanId: string;
+  paymentNumber: number;
+  dueDate: string; // ISO YYYY-MM-DD
+  principalUah: number;
+  interestUah: number;
+  commissionUah: number;
+  totalPaymentUah: number;
+  remainingBalanceUah: number;
+  isPaid: boolean;
+  actualUsdRate?: number;
+}
+
+export interface NetWorthSnapshot {
+  id: string;
+  date: string; // ISO YYYY-MM-DD
+  cashUah: number;
+  cashUsd: number;
+  stocksUsd: number;
+  ovdpUah: number;
+  debtUah: number;
+  netWorthUah: number;
+  netWorthUsd: number;
+  usdRate: number;
+  eurRate: number;
+}
+
+export interface AppSettings {
+  activeFxSource: FxSource;
+  manualUsdRate: number;
+  manualEurRate: number;
+  ovdpSpread: number;
+  ovdpGoalUah: number;
+  finnhubKey: string;
+  googleClientId: string;
+}
+
+export interface MetaRecord<T = unknown> {
+  key: string;
+  value: T;
+  updatedAt: string; // ISO timestamp
+}
+
+export interface FinCoreData {
+  schemaVersion: 1;
+  exportedAt: string; // ISO timestamp
+  fxTransactions: FxTransaction[];
+  stockTransactions: StockTransaction[];
+  ovdpIssues: OvdpIssue[];
+  ovdpPurchases: OvdpPurchase[];
+  ovdpPayoutOverrides: OvdpPayoutOverride[];
+  loans: Loan[];
+  loanPayments: LoanPayment[];
+  netWorthSnapshots: NetWorthSnapshot[];
+  settings: AppSettings;
+}
+
+export const DEFAULT_APP_SETTINGS: AppSettings = {
+  activeFxSource: 'NBU',
+  manualUsdRate: 41.5,
+  manualEurRate: 45.0,
+  ovdpSpread: 0,
+  ovdpGoalUah: 0,
+  finnhubKey: '',
+  googleClientId: '',
+};

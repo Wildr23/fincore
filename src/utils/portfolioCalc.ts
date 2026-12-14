@@ -1,0 +1,572 @@
+import Decimal from 'decimal.js';
+import type {
+  CurrencyCode,
+  FxRates,
+  FxTransaction,
+  OvdpIssue,
+  OvdpPayoutKey,
+  OvdpPayoutOverride,
+  OvdpPayoutType,
+  OvdpPurchase,
+  StockTransaction,
+} from '../types/finance';
+
+const ZERO = new Decimal(0);
+const HUNDRED = new Decimal(100);
+const DAYS_PER_YEAR = new Decimal(365);
+const SHARE_EPSILON = new Decimal('1e-8');
+const MS_PER_DAY = 86_400_000;
+
+export function parseIsoDateUtcMs(isoDate: string): number {
+  const [yearStr, monthStr, dayStr] = isoDate.split('-');
+  const year = Number(yearStr);
+  const month = Number(monthStr);
+  const day = Number(dayStr);
+  return Date.UTC(year, month - 1, day);
+}
+
+export function daysBetweenIsoDates(fromDate: string, toDate: string): number {
+  return (parseIsoDateUtcMs(toDate) - parseIsoDateUtcMs(fromDate)) / MS_PER_DAY;
+}
+
+export interface CashSummary {
+  balances: Record<CurrencyCode, number>;
+  uahEquivalents: Record<CurrencyCode, number>;
+  usdEquivalents: Record<CurrencyCode, number>;
+  totalCashUah: number;
+  totalCashUsd: number;
+  eurUsdRate: number;
+}
+
+export function calcCashSummary(
+  transactions: FxTransaction[],
+  rates: FxRates,
+): CashSummary {
+  const bal: Record<CurrencyCode, Decimal> = {
+    USD: ZERO,
+    EUR: ZERO,
+    UAH: ZERO,
+  };
+
+  for (const tx of transactions) {
+    bal[tx.currency] = bal[tx.currency].plus(tx.amount);
+  }
+
+  const usdUah = new Decimal(rates.usdUah);
+  const eurUah = new Decimal(rates.eurUah);
+  const hasUsdRate = usdUah.gt(ZERO);
+
+  // EUR -> USD MUST be derived via EURUAH / USDUAH
+  const eurUsdRate = hasUsdRate ? eurUah.div(usdUah) : ZERO;
+
+  const uahFromUsd = bal.USD.mul(usdUah);
+  const uahFromEur = bal.EUR.mul(eurUah);
+  const uahFromUah = bal.UAH;
+  const totalCashUah = uahFromUah.plus(uahFromUsd).plus(uahFromEur);
+
+  const usdFromUsd = bal.USD;
+  const usdFromEur = bal.EUR.mul(eurUsdRate);
+  const usdFromUah = hasUsdRate ? bal.UAH.div(usdUah) : ZERO;
+  const totalCashUsd = usdFromUsd.plus(usdFromEur).plus(usdFromUah);
+
+  return {
+    balances: {
+      USD: bal.USD.toNumber(),
+      EUR: bal.EUR.toNumber(),
+      UAH: bal.UAH.toNumber(),
+    },
+    uahEquivalents: {
+      USD: uahFromUsd.toNumber(),
+      EUR: uahFromEur.toNumber(),
+      UAH: uahFromUah.toNumber(),
+    },
+    usdEquivalents: {
+      USD: usdFromUsd.toNumber(),
+      EUR: usdFromEur.toNumber(),
+      UAH: usdFromUah.toNumber(),
+    },
+    totalCashUah: totalCashUah.toNumber(),
+    totalCashUsd: totalCashUsd.toNumber(),
+    eurUsdRate: eurUsdRate.toNumber(),
+  };
+}
+
+export interface StockHolding {
+  ticker: string;
+  exchange?: string;
+  shares: number;
+  isActive: boolean;
+  avgBuyPriceUsd: number;
+  avgCostPerShareUsd: number;
+  costBasisUsd: number;
+  currentPriceUsd: number | null;
+  marketValueUsd: number;
+  unrealizedPnlUsd: number;
+  unrealizedPnlPct: number;
+  realizedPnlUsd: number;
+  totalPnlUsd: number;
+  totalFeesUsd: number;
+  transactionCount: number;
+}
+
+export interface StockPortfolioSummary {
+  holdings: StockHolding[];
+  activeHoldings: StockHolding[];
+  closedHoldings: StockHolding[];
+  totalCostBasisUsd: number;
+  totalMarketValueUsd: number;
+  totalUnrealizedPnlUsd: number;
+  totalRealizedPnlUsd: number;
+  totalPnlUsd: number;
+  totalPnlPct: number;
+}
+
+export function calcStockHoldings(
+  transactions: StockTransaction[],
+  currentPricesUsd: Record<string, number> = {},
+): StockPortfolioSummary {
+  const grouped = new Map<
+    string,
+    Array<{ tx: StockTransaction; index: number }>
+  >();
+
+  transactions.forEach((tx, index) => {
+    const ticker = tx.ticker.trim().toUpperCase();
+    const list = grouped.get(ticker);
+    if (list) {
+      list.push({ tx, index });
+    } else {
+      grouped.set(ticker, [{ tx, index }]);
+    }
+  });
+
+  const normalizedPrices = new Map<string, Decimal>();
+  for (const [ticker, price] of Object.entries(currentPricesUsd)) {
+    normalizedPrices.set(ticker.trim().toUpperCase(), new Decimal(price));
+  }
+
+  const holdings: StockHolding[] = [];
+
+  for (const [ticker, entries] of grouped.entries()) {
+    entries.sort((a, b) => {
+      if (a.tx.date !== b.tx.date) {
+        return a.tx.date < b.tx.date ? -1 : 1;
+      }
+      return a.index - b.index;
+    });
+
+    let netShares = ZERO;
+    let costPool = ZERO;
+    let buyQtySum = ZERO;
+    let buyGrossSum = ZERO;
+    let buyFeesSum = ZERO;
+    let totalFees = ZERO;
+    let realizedPnl = ZERO;
+    let exchange: string | undefined;
+
+    for (const { tx } of entries) {
+      if (tx.exchange) {
+        exchange = tx.exchange;
+      }
+      const qty = new Decimal(tx.shares);
+      const price = new Decimal(tx.priceUsd);
+      const fee = new Decimal(tx.feeUsd);
+      totalFees = totalFees.plus(fee);
+
+      if (qty.gt(ZERO)) {
+        const gross = qty.mul(price);
+        buyQtySum = buyQtySum.plus(qty);
+        buyGrossSum = buyGrossSum.plus(gross);
+        buyFeesSum = buyFeesSum.plus(fee);
+        costPool = costPool.plus(gross).plus(fee);
+        netShares = netShares.plus(qty);
+      } else if (qty.lt(ZERO)) {
+        const sellQty = qty.abs();
+        const avgCostBeforeSell = netShares.gt(ZERO)
+          ? costPool.div(netShares)
+          : ZERO;
+        const matchedQty = Decimal.min(sellQty, Decimal.max(netShares, ZERO));
+        const soldCost = avgCostBeforeSell.mul(matchedQty);
+        const proceeds = sellQty.mul(price).minus(fee);
+
+        realizedPnl = realizedPnl.plus(proceeds.minus(soldCost));
+        costPool = Decimal.max(ZERO, costPool.minus(soldCost));
+        netShares = netShares.minus(sellQty);
+      }
+    }
+
+    const isActive = netShares.abs().gte(SHARE_EPSILON);
+    const finalShares = isActive ? netShares : ZERO;
+    const costBasis = isActive ? costPool : ZERO;
+
+    const avgBuyPrice = buyQtySum.gt(ZERO)
+      ? buyGrossSum.div(buyQtySum)
+      : ZERO;
+    const avgCostPerShare = isActive
+      ? costBasis.div(finalShares)
+      : buyQtySum.gt(ZERO)
+        ? buyGrossSum.plus(buyFeesSum).div(buyQtySum)
+        : ZERO;
+
+    const livePrice = normalizedPrices.get(ticker) ?? null;
+
+    let marketValue = ZERO;
+    let unrealizedPnl = ZERO;
+    let unrealizedPnlPct = ZERO;
+
+    if (isActive) {
+      if (livePrice !== null) {
+        marketValue = finalShares.mul(livePrice);
+        unrealizedPnl = marketValue.minus(costBasis);
+        unrealizedPnlPct = costBasis.gt(ZERO)
+          ? unrealizedPnl.div(costBasis).mul(HUNDRED)
+          : ZERO;
+      } else {
+        marketValue = costBasis;
+      }
+    }
+
+    const totalPnl = realizedPnl.plus(unrealizedPnl);
+
+    holdings.push({
+      ticker,
+      exchange,
+      shares: finalShares.toNumber(),
+      isActive,
+      avgBuyPriceUsd: avgBuyPrice.toNumber(),
+      avgCostPerShareUsd: avgCostPerShare.toNumber(),
+      costBasisUsd: costBasis.toNumber(),
+      currentPriceUsd: livePrice !== null ? livePrice.toNumber() : null,
+      marketValueUsd: marketValue.toNumber(),
+      unrealizedPnlUsd: unrealizedPnl.toNumber(),
+      unrealizedPnlPct: unrealizedPnlPct.toNumber(),
+      realizedPnlUsd: realizedPnl.toNumber(),
+      totalPnlUsd: totalPnl.toNumber(),
+      totalFeesUsd: totalFees.toNumber(),
+      transactionCount: entries.length,
+    });
+  }
+
+  holdings.sort((a, b) => {
+    if (a.isActive !== b.isActive) {
+      return a.isActive ? -1 : 1;
+    }
+    return b.marketValueUsd - a.marketValueUsd || a.ticker.localeCompare(b.ticker);
+  });
+
+  const activeHoldings = holdings.filter((h) => h.isActive);
+  const closedHoldings = holdings.filter((h) => !h.isActive);
+
+  let totalCostBasis = ZERO;
+  let totalMarketValue = ZERO;
+  let totalUnrealizedPnl = ZERO;
+  let totalRealizedPnl = ZERO;
+
+  for (const h of holdings) {
+    totalCostBasis = totalCostBasis.plus(h.costBasisUsd);
+    totalMarketValue = totalMarketValue.plus(h.marketValueUsd);
+    totalUnrealizedPnl = totalUnrealizedPnl.plus(h.unrealizedPnlUsd);
+    totalRealizedPnl = totalRealizedPnl.plus(h.realizedPnlUsd);
+  }
+
+  const totalPnl = totalUnrealizedPnl.plus(totalRealizedPnl);
+  const totalPnlPct = totalCostBasis.gt(ZERO)
+    ? totalUnrealizedPnl.div(totalCostBasis).mul(HUNDRED)
+    : ZERO;
+
+  return {
+    holdings,
+    activeHoldings,
+    closedHoldings,
+    totalCostBasisUsd: totalCostBasis.toNumber(),
+    totalMarketValueUsd: totalMarketValue.toNumber(),
+    totalUnrealizedPnlUsd: totalUnrealizedPnl.toNumber(),
+    totalRealizedPnlUsd: totalRealizedPnl.toNumber(),
+    totalPnlUsd: totalPnl.toNumber(),
+    totalPnlPct: totalPnlPct.toNumber(),
+  };
+}
+
+export interface OvdpCalcOptions {
+  currentUsdRate: number;
+  ovdpSpread?: number;
+  ovdpGoalUah?: number;
+}
+
+export interface OvdpPayoutRow {
+  key: OvdpPayoutKey;
+  isin: string;
+  date: string;
+  type: OvdpPayoutType;
+  calculatedQty: number;
+  eligibleQty: number;
+  hasQtyOverride: boolean;
+  unitPayoutUah: number;
+  amountUah: number;
+  appliedUsdRate: number;
+  amountUsd: number;
+  isPaid: boolean;
+}
+
+export interface OvdpIssueSummary {
+  isin: string;
+  maturityDate: string;
+  totalQuantity: number;
+  ownInvestedUah: number;
+  reinvestedUah: number;
+  totalCostUah: number;
+  receivedPayoutsUah: number;
+  futurePayoutsUah: number;
+}
+
+export interface OvdpGoalProgress {
+  goalUah: number;
+  currentValueUah: number;
+  remainingUah: number;
+  progressPct: number;
+  cappedProgressPct: number;
+}
+
+export interface OvdpPortfolioSummary {
+  payouts: OvdpPayoutRow[];
+  perIsin: OvdpIssueSummary[];
+  ownInvestedUah: number;
+  ownInvestedUsd: number;
+  reinvestedUah: number;
+  reinvestedUsd: number;
+  totalCostUah: number;
+  totalCostUsd: number;
+  receivedPayoutsUah: number;
+  receivedPayoutsUsd: number;
+  futurePayoutsUah: number;
+  futurePayoutsUsd: number;
+  totalPayoutsUah: number;
+  totalPayoutsUsd: number;
+  expectedProfitUah: number;
+  expectedProfitUsd: number;
+  simpleAnnualYieldUah: number;
+  breakevenUsdRate: number;
+  goalProgress: OvdpGoalProgress;
+}
+
+export function calcOvdpPortfolio(
+  issues: OvdpIssue[],
+  purchases: OvdpPurchase[],
+  overrides: OvdpPayoutOverride[],
+  options: OvdpCalcOptions,
+): OvdpPortfolioSummary {
+  const effectiveUsdRate = new Decimal(options.currentUsdRate).plus(
+    options.ovdpSpread ?? 0,
+  );
+  const overrideMap = new Map<OvdpPayoutKey, OvdpPayoutOverride>();
+  for (const ov of overrides) {
+    overrideMap.set(ov.key, ov);
+  }
+
+  const issueMap = new Map<string, OvdpIssue>();
+  const purchasesByIsin = new Map<string, OvdpPurchase[]>();
+  for (const issue of issues) {
+    issueMap.set(issue.isin, issue);
+    purchasesByIsin.set(issue.isin, []);
+  }
+  for (const purchase of purchases) {
+    const list = purchasesByIsin.get(purchase.isin);
+    if (list) {
+      list.push(purchase);
+    } else {
+      purchasesByIsin.set(purchase.isin, [purchase]);
+    }
+  }
+
+  const payouts: OvdpPayoutRow[] = [];
+  const receivedByIsin = new Map<string, Decimal>();
+  const futureByIsin = new Map<string, Decimal>();
+
+  let receivedPayoutsUah = ZERO;
+  let receivedPayoutsUsd = ZERO;
+  let futurePayoutsUah = ZERO;
+  let futurePayoutsUsd = ZERO;
+
+  for (const issue of issues) {
+    const isinPurchases = purchasesByIsin.get(issue.isin) ?? [];
+
+    for (const item of issue.schedule) {
+      const key: OvdpPayoutKey = `${issue.isin}_${item.date}`;
+      const ov = overrideMap.get(key);
+
+      // Strict purchaseDate < row.date rule
+      let calcQty = ZERO;
+      for (const p of isinPurchases) {
+        if (p.purchaseDate < item.date) {
+          calcQty = calcQty.plus(p.quantity);
+        }
+      }
+
+      const hasQtyOverride = ov?.qtyOverride !== undefined;
+      const eligibleQty = hasQtyOverride
+        ? new Decimal(ov!.qtyOverride!)
+        : calcQty;
+
+      const unitPayout = new Decimal(
+        item.type === 'COUPON' ? issue.couponUah : issue.redemptionUah,
+      );
+      const amountUah = eligibleQty.mul(unitPayout);
+
+      const isPaid = ov?.receivedConfirmed === true;
+      const appliedUsdRate =
+        ov?.actualUsdRate !== undefined
+          ? new Decimal(ov.actualUsdRate)
+          : effectiveUsdRate;
+      const amountUsd = appliedUsdRate.gt(ZERO)
+        ? amountUah.div(appliedUsdRate)
+        : ZERO;
+
+      if (isPaid) {
+        receivedPayoutsUah = receivedPayoutsUah.plus(amountUah);
+        receivedPayoutsUsd = receivedPayoutsUsd.plus(amountUsd);
+        receivedByIsin.set(
+          issue.isin,
+          (receivedByIsin.get(issue.isin) ?? ZERO).plus(amountUah),
+        );
+      } else {
+        futurePayoutsUah = futurePayoutsUah.plus(amountUah);
+        futurePayoutsUsd = futurePayoutsUsd.plus(amountUsd);
+        futureByIsin.set(
+          issue.isin,
+          (futureByIsin.get(issue.isin) ?? ZERO).plus(amountUah),
+        );
+      }
+
+      payouts.push({
+        key,
+        isin: issue.isin,
+        date: item.date,
+        type: item.type,
+        calculatedQty: calcQty.toNumber(),
+        eligibleQty: eligibleQty.toNumber(),
+        hasQtyOverride,
+        unitPayoutUah: unitPayout.toNumber(),
+        amountUah: amountUah.toNumber(),
+        appliedUsdRate: appliedUsdRate.toNumber(),
+        amountUsd: amountUsd.toNumber(),
+        isPaid,
+      });
+    }
+  }
+
+  payouts.sort((a, b) => {
+    if (a.date !== b.date) {
+      return a.date < b.date ? -1 : 1;
+    }
+    if (a.isin !== b.isin) {
+      return a.isin.localeCompare(b.isin);
+    }
+    if (a.type !== b.type) {
+      return a.type === 'COUPON' ? -1 : 1;
+    }
+    return 0;
+  });
+
+  let ownInvestedUah = ZERO;
+  let ownInvestedUsd = ZERO;
+  let reinvestedUah = ZERO;
+  let reinvestedUsd = ZERO;
+  let totalUahYears = ZERO;
+
+  const ownByIsin = new Map<string, Decimal>();
+  const reinvByIsin = new Map<string, Decimal>();
+  const qtyByIsin = new Map<string, Decimal>();
+
+  for (const p of purchases) {
+    const qty = new Decimal(p.quantity);
+    const costUah = new Decimal(p.priceUah).mul(qty);
+    const rate = new Decimal(p.usdRateAtPurchase);
+    const costUsd = rate.gt(ZERO) ? costUah.div(rate) : ZERO;
+
+    qtyByIsin.set(p.isin, (qtyByIsin.get(p.isin) ?? ZERO).plus(qty));
+
+    if (p.isReinvestment) {
+      reinvestedUah = reinvestedUah.plus(costUah);
+      reinvestedUsd = reinvestedUsd.plus(costUsd);
+      reinvByIsin.set(p.isin, (reinvByIsin.get(p.isin) ?? ZERO).plus(costUah));
+    } else {
+      ownInvestedUah = ownInvestedUah.plus(costUah);
+      ownInvestedUsd = ownInvestedUsd.plus(costUsd);
+      ownByIsin.set(p.isin, (ownByIsin.get(p.isin) ?? ZERO).plus(costUah));
+    }
+
+    const issue = issueMap.get(p.isin);
+    if (issue) {
+      const days = Math.max(0, daysBetweenIsoDates(p.purchaseDate, issue.maturityDate));
+      const years = new Decimal(days).div(DAYS_PER_YEAR);
+      totalUahYears = totalUahYears.plus(costUah.mul(years));
+    }
+  }
+
+  const totalCostUah = ownInvestedUah.plus(reinvestedUah);
+  const totalCostUsd = ownInvestedUsd.plus(reinvestedUsd);
+  const totalPayoutsUah = receivedPayoutsUah.plus(futurePayoutsUah);
+  const totalPayoutsUsd = receivedPayoutsUsd.plus(futurePayoutsUsd);
+
+  const expectedProfitUah = totalPayoutsUah.minus(totalCostUah);
+  const expectedProfitUsd = totalPayoutsUsd.minus(totalCostUsd);
+
+  const simpleAnnualYieldUah = totalUahYears.gt(ZERO)
+    ? expectedProfitUah.div(totalUahYears).mul(HUNDRED)
+    : ZERO;
+
+  // breakevenUsdRate = futurePayoutsUah / ownInvestedUsd
+  const breakevenUsdRate = ownInvestedUsd.gt(ZERO)
+    ? futurePayoutsUah.div(ownInvestedUsd)
+    : ZERO;
+
+  const goalUah = new Decimal(options.ovdpGoalUah ?? 0);
+  const remainingGoalUah = Decimal.max(ZERO, goalUah.minus(futurePayoutsUah));
+  const rawProgressPct = goalUah.gt(ZERO)
+    ? futurePayoutsUah.div(goalUah).mul(HUNDRED)
+    : ZERO;
+  const cappedProgressPct = Decimal.min(HUNDRED, Decimal.max(ZERO, rawProgressPct));
+
+  const perIsin: OvdpIssueSummary[] = issues.map((issue) => {
+    const own = ownByIsin.get(issue.isin) ?? ZERO;
+    const reinv = reinvByIsin.get(issue.isin) ?? ZERO;
+    return {
+      isin: issue.isin,
+      maturityDate: issue.maturityDate,
+      totalQuantity: (qtyByIsin.get(issue.isin) ?? ZERO).toNumber(),
+      ownInvestedUah: own.toNumber(),
+      reinvestedUah: reinv.toNumber(),
+      totalCostUah: own.plus(reinv).toNumber(),
+      receivedPayoutsUah: (receivedByIsin.get(issue.isin) ?? ZERO).toNumber(),
+      futurePayoutsUah: (futureByIsin.get(issue.isin) ?? ZERO).toNumber(),
+    };
+  });
+
+  return {
+    payouts,
+    perIsin,
+    ownInvestedUah: ownInvestedUah.toNumber(),
+    ownInvestedUsd: ownInvestedUsd.toNumber(),
+    reinvestedUah: reinvestedUah.toNumber(),
+    reinvestedUsd: reinvestedUsd.toNumber(),
+    totalCostUah: totalCostUah.toNumber(),
+    totalCostUsd: totalCostUsd.toNumber(),
+    receivedPayoutsUah: receivedPayoutsUah.toNumber(),
+    receivedPayoutsUsd: receivedPayoutsUsd.toNumber(),
+    futurePayoutsUah: futurePayoutsUah.toNumber(),
+    futurePayoutsUsd: futurePayoutsUsd.toNumber(),
+    totalPayoutsUah: totalPayoutsUah.toNumber(),
+    totalPayoutsUsd: totalPayoutsUsd.toNumber(),
+    expectedProfitUah: expectedProfitUah.toNumber(),
+    expectedProfitUsd: expectedProfitUsd.toNumber(),
+    simpleAnnualYieldUah: simpleAnnualYieldUah.toNumber(),
+    breakevenUsdRate: breakevenUsdRate.toNumber(),
+    goalProgress: {
+      goalUah: goalUah.toNumber(),
+      currentValueUah: futurePayoutsUah.toNumber(),
+      remainingUah: remainingGoalUah.toNumber(),
+      progressPct: rawProgressPct.toNumber(),
+      cappedProgressPct: cappedProgressPct.toNumber(),
+    },
+  };
+}
