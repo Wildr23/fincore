@@ -262,6 +262,61 @@ describe('OVDP portfolio engine', () => {
     expect(res.payouts[0]?.eligibleQty).toBe(7);
     expect(res.payouts[0]?.amountUah).toBe(700);
   });
+
+  it('computes currentMarketValueUah (nominal + NKD) separately from futurePayoutsUah', () => {
+    const issues: OvdpIssue[] = [
+      {
+        isin: 'UA4000227045',
+        nominalUah: 1000,
+        couponUah: 80,
+        redemptionUah: 1000,
+        maturityDate: '2026-11-20',
+        schedule: [
+          { date: '2025-11-20', type: 'COUPON' },
+          { date: '2026-05-20', type: 'COUPON' },
+          { date: '2026-11-20', type: 'COUPON' },
+          { date: '2026-11-20', type: 'REDEMPTION' },
+        ],
+      },
+    ];
+
+    const purchases: OvdpPurchase[] = [
+      {
+        id: 'p1',
+        purchaseDate: '2025-11-10',
+        isin: 'UA4000227045',
+        isReinvestment: false,
+        priceUah: 1010,
+        quantity: 10,
+        usdRateAtPurchase: 41,
+      },
+    ];
+
+    const overrides: OvdpPayoutOverride[] = [
+      {
+        key: 'UA4000227045_2025-11-20',
+        receivedConfirmed: true,
+        actualUsdRate: 41.5,
+      },
+    ];
+
+    // Halfway between 2025-11-20 and 2026-05-20 (181 days total; 2026-02-19 is 91 days elapsed)
+    const result = calcOvdpPortfolio(issues, purchases, overrides, {
+      currentUsdRate: 42,
+      asOfDate: '2026-02-19',
+    });
+
+    const expectedNkd = 10 * 80 * (91 / 181);
+    const expectedMarketVal = 10 * 1000 + expectedNkd;
+
+    expect(result.accruedInterestUah).toBeCloseTo(expectedNkd, 4);
+    expect(result.currentMarketValueUah).toBeCloseTo(expectedMarketVal, 4);
+    expect(result.currentMarketValueUsd).toBeCloseTo(expectedMarketVal / 42, 4);
+    expect(result.totalCostUah).toBe(10_100);
+    // Future payouts = 2 unpaid coupons (1600) + redemption (10000) = 11600 (strictly > currentMarketValueUah)
+    expect(result.futurePayoutsUah).toBe(11_600);
+    expect(result.currentMarketValueUah).toBeLessThan(result.futurePayoutsUah);
+  });
 });
 
 describe('Loan FX savings & scenario curve', () => {
@@ -458,11 +513,20 @@ describe('Mortgage simulator', () => {
     expect(res.savedInterestUah).toBeCloseTo(skippedMonths * 5000, 6);
     expect(res.savedInterestUsd).toBeGreaterThan(0);
 
-    // 12-month interest = 12 * 5000 = 60,000; startPot income = 200,000 * 0.16 = 32,000
+    // 12-month interest = 12 * 5000 = 60,000; 12-month total payments = 12 * 15,000 = 180,000
+    // startPot income = 200,000 * 0.16 = 32,000
     expect(res.next12mInterestUah).toBe(60_000);
+    expect(res.next12mTotalPaymentsUah).toBe(180_000);
     expect(res.interestCoverage12mPct).toBeCloseTo((32_000 / 60_000) * 100, 6);
-    // 100% coverage capital = 60,000 / 0.16 = 375,000 UAH
+    expect(res.totalPaymentCoverage12mPct).toBeCloseTo((32_000 / 180_000) * 100, 6);
+    // 0% mortgage capital = 60,000 / 0.16 = 375,000 UAH; remaining = 175,000 UAH (not 375,000)
     expect(res.fullCoverageCapitalUah).toBeCloseTo(375_000, 6);
+    expect(res.remainingForInterestCoverageUah).toBeCloseTo(175_000, 6);
+    expect(res.remainingForInterestCoverageUsd).toBeCloseTo(175_000 / 42, 6);
+    // Self-paying mortgage capital = 180,000 / 0.16 = 1,125,000 UAH; remaining = 925,000 UAH
+    expect(res.selfPayingCapitalUah).toBeCloseTo(1_125_000, 6);
+    expect(res.remainingForSelfPayingUah).toBeCloseTo(925_000, 6);
+    expect(res.remainingForSelfPayingUsd).toBeCloseTo(925_000 / 42, 6);
 
     // Sensitivity matrix is 5x5 and FX table has 5 scenarios
     expect(res.sensitivityMatrix.yields).toHaveLength(5);
@@ -512,5 +576,116 @@ describe('Mortgage simulator', () => {
     // With redirect it crosses before 2028-01-15 step-up, without redirect it crosses after
     expect(withRedirect.beforeStepUp).toBe(true);
     expect(withoutRedirect.beforeStepUp).toBe(false);
+  });
+
+  it('computes mortgage USD breakeven rate (~79.87 UAH/USD) and annual devaluation (~7.67%/yr) for full 20y term and early payoff', () => {
+    // 20-year (240 months) eOselia mortgage: 7% for years 1-10, 10% for years 11-20, classic/declining principal
+    const principal = 2_490_000;
+    const baseUsdRate = 41.5; // 60,000 USD principal
+    const downPaymentUah = 622_500; // 15,000 USD down payment -> total 75,000 USD / 61 m2 = 1229.51 $/m2
+    const mortgageLoan: Loan = {
+      id: 'm-20y',
+      name: 'єОселя 20р',
+      type: 'MORTGAGE',
+      contractNumber: 'EO-20',
+      contractDate: '2026-01-01',
+      totalAssetCostUah: principal + downPaymentUah,
+      downPaymentUah,
+      principalUah: principal,
+      baseUsdRate,
+      rateInitialPct: 7,
+      rateStepUpPct: 10,
+      rateStepUpDate: '2036-01-15',
+      areaSqm: 61,
+      isActive: true,
+    };
+
+    // Build 240-month annuity schedule with 7% first 10y, then 10% for remaining 10y
+    const mortgagePayments: LoanPayment[] = [];
+    let balance = principal;
+    const r1 = 0.07 / 12;
+    const pmt1 = (principal * r1) / (1 - Math.pow(1 + r1, -240));
+    let pmt2 = 0;
+
+    for (let i = 0; i < 240; i += 1) {
+      const year = 2026 + Math.floor(i / 12);
+      const month = (i % 12) + 1;
+      const dueDate = `${year}-${String(month).padStart(2, '0')}-15`;
+
+      const isStepUp = i >= 120;
+      const r = isStepUp ? 0.1 / 12 : r1;
+      if (i === 120) {
+        pmt2 = (balance * r) / (1 - Math.pow(1 + r, -120));
+      }
+      const pmt = isStepUp ? pmt2 : pmt1;
+      const interest = balance * r;
+      const prin = i === 239 ? balance : pmt - interest;
+      balance = Math.max(0, balance - prin);
+
+      mortgagePayments.push({
+        id: `m20-${i + 1}`,
+        loanId: 'm-20y',
+        paymentNumber: i + 1,
+        dueDate,
+        principalUah: prin,
+        interestUah: interest,
+        commissionUah: 0,
+        totalPaymentUah: prin + interest,
+        remainingBalanceUah: balance,
+        isPaid: false,
+      });
+    }
+
+    const res = simulateMortgage(
+      { mortgageLoan, mortgagePayments },
+      {
+        startPotUah: 300_000,
+        monthlyContributionUah: 30_000,
+        annualYieldPct: 14,
+        taxPct: 0,
+        annualDevaluationPct: 5,
+        redirectAutoLoan: false,
+        currentUsdRate: baseUsdRate,
+        asOfDate: '2026-01-01',
+      },
+    );
+
+    const { fullTerm, earlyPayoff, purchasePricePerSqmUsd } = res.usdBreakeven;
+
+    // Purchase price = (15,000 + 60,000) / 61 = 1229.51 $/m²
+    expect(purchasePricePerSqmUsd).toBeCloseTo(75_000 / 61, 2);
+
+    // Full 20y term breakeven rate ~79.87 ₴/$ and breakeven annual devaluation ~7.67%/yr
+    expect(fullTerm.avgBreakevenUsdRate).toBeGreaterThan(78);
+    expect(fullTerm.avgBreakevenUsdRate).toBeLessThan(83);
+    expect(fullTerm.breakevenAnnualDevaluationPct).toBeGreaterThan(7);
+    expect(fullTerm.breakevenAnnualDevaluationPct).toBeLessThan(8.5);
+
+    // Verify exact bisection identity: at breakevenAnnualDevaluationPct, effective $/m² == purchase $/m²
+    const atBreakeven = simulateMortgage(
+      { mortgageLoan, mortgagePayments },
+      {
+        startPotUah: 300_000,
+        monthlyContributionUah: 30_000,
+        annualYieldPct: 14,
+        taxPct: 0,
+        annualDevaluationPct: fullTerm.breakevenAnnualDevaluationPct,
+        redirectAutoLoan: false,
+        currentUsdRate: baseUsdRate,
+        asOfDate: '2026-01-01',
+      },
+    );
+    expect(atBreakeven.usdBreakeven.fullTerm.effectivePricePerSqmUsd).toBeCloseTo(
+      purchasePricePerSqmUsd,
+      4,
+    );
+    expect(atBreakeven.usdBreakeven.fullTerm.deltaPricePerSqmUsd).toBeCloseTo(0, 4);
+
+    // Early payoff has strictly lower total UAH to pay and lower breakeven USD rate than full 20y term
+    expect(res.crossingPoint).not.toBeNull();
+    expect(earlyPayoff.avgBreakevenUsdRate).toBeLessThan(fullTerm.avgBreakevenUsdRate);
+    expect(earlyPayoff.effectivePricePerSqmUsd).toBeLessThan(
+      fullTerm.effectivePricePerSqmUsd,
+    );
   });
 });

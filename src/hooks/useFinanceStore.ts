@@ -13,6 +13,7 @@ import {
   exportToJson,
   getMetaValue,
   importFromJson,
+  mergeAppSettings,
   META_KEYS,
   saveAppSettings,
 } from '../db/database';
@@ -37,6 +38,7 @@ import {
 import {
   DEFAULT_APP_SETTINGS,
   type AppSettings,
+  type BankTransaction,
   type FinCoreData,
   type FxRates,
   type FxTransaction,
@@ -47,6 +49,7 @@ import {
   type OvdpPayoutKey,
   type OvdpPayoutOverride,
   type OvdpPurchase,
+  type PhysicalAsset,
   type StockTransaction,
 } from '../types/finance';
 import { calcLoanSummary, getTodayIsoDate, type LoanSummary } from '../utils/loanCalc';
@@ -58,9 +61,11 @@ import {
 import {
   calcCashSummary,
   calcOvdpPortfolio,
+  calcPhysicalAssetsSummary,
   calcStockHoldings,
   type CashSummary,
   type OvdpPortfolioSummary,
+  type PhysicalAssetsSummary,
   type StockPortfolioSummary,
 } from '../utils/portfolioCalc';
 
@@ -93,6 +98,12 @@ export interface NetWorthSummary {
   stocksUsd: number;
   ovdpUah: number;
   ovdpUsd: number;
+  liquidAssetsUah: number;
+  liquidAssetsUsd: number;
+  physicalAssetsUah: number;
+  physicalAssetsUsd: number;
+  physicalEquityUah: number;
+  physicalEquityUsd: number;
   totalAssetsUah: number;
   totalAssetsUsd: number;
   totalDebtUah: number;
@@ -111,6 +122,8 @@ export interface FinanceStore {
   ovdpPayoutOverrides: OvdpPayoutOverride[];
   loans: Loan[];
   loanPayments: LoanPayment[];
+  physicalAssets: PhysicalAsset[];
+  bankTransactions: BankTransaction[];
   netWorthSnapshots: NetWorthSnapshot[];
   settings: AppSettings;
   cachedFxRates: CachedFxRatesStore;
@@ -120,6 +133,7 @@ export interface FinanceStore {
   cashSummary: CashSummary;
   stockSummary: StockPortfolioSummary;
   ovdpSummary: OvdpPortfolioSummary;
+  physicalAssetsSummary: PhysicalAssetsSummary;
   loanSummaries: LoanSummary[];
   autoLoanSummary: LoanSummary | null;
   mortgageLoanSummary: LoanSummary | null;
@@ -148,15 +162,23 @@ export interface FinanceStore {
   saveFxTransaction: (tx: FxTransaction) => Promise<void>;
   deleteFxTransaction: (id: string) => Promise<void>;
   saveStockTransaction: (tx: StockTransaction) => Promise<void>;
+  bulkSaveStockTransactions: (txs: StockTransaction[]) => Promise<void>;
   deleteStockTransaction: (id: string) => Promise<void>;
   saveOvdpIssue: (issue: OvdpIssue) => Promise<void>;
   deleteOvdpIssue: (isin: string) => Promise<void>;
   saveOvdpPurchase: (purchase: OvdpPurchase) => Promise<void>;
+  bulkSaveOvdpPurchases: (purchases: OvdpPurchase[]) => Promise<void>;
   deleteOvdpPurchase: (id: string) => Promise<void>;
   saveOvdpPayoutOverride: (override: OvdpPayoutOverride) => Promise<void>;
+  bulkSaveOvdpPayoutOverrides: (overrides: OvdpPayoutOverride[]) => Promise<void>;
   deleteOvdpPayoutOverride: (key: OvdpPayoutKey) => Promise<void>;
+  saveBankTransaction: (tx: BankTransaction) => Promise<void>;
+  bulkSaveBankTransactions: (txs: BankTransaction[]) => Promise<void>;
+  deleteBankTransaction: (id: string) => Promise<void>;
   saveLoan: (loan: Loan) => Promise<void>;
   deleteLoan: (id: string) => Promise<void>;
+  savePhysicalAsset: (asset: PhysicalAsset) => Promise<void>;
+  deletePhysicalAsset: (id: string) => Promise<void>;
   saveLoanPayment: (payment: LoanPayment) => Promise<void>;
   bulkSaveLoanPayments: (payments: LoanPayment[]) => Promise<void>;
   markLoanPaymentPaid: (
@@ -180,6 +202,8 @@ interface RawDbSnapshot {
   ovdpPayoutOverrides: OvdpPayoutOverride[];
   loans: Loan[];
   loanPayments: LoanPayment[];
+  physicalAssets: PhysicalAsset[];
+  bankTransactions: BankTransaction[];
   netWorthSnapshots: NetWorthSnapshot[];
   settings: AppSettings;
   cachedFxRates: CachedFxRatesStore;
@@ -194,6 +218,8 @@ const EMPTY_RAW_SNAPSHOT: RawDbSnapshot = {
   ovdpPayoutOverrides: [],
   loans: [],
   loanPayments: [],
+  physicalAssets: [],
+  bankTransactions: [],
   netWorthSnapshots: [],
   settings: DEFAULT_APP_SETTINGS,
   cachedFxRates: {},
@@ -221,6 +247,8 @@ export function useFinanceStore(): FinanceStore {
       ovdpPayoutOverrides,
       loans,
       loanPayments,
+      physicalAssets,
+      bankTransactions,
       netWorthSnapshots,
       savedSettings,
       cachedFx,
@@ -233,6 +261,8 @@ export function useFinanceStore(): FinanceStore {
       db.ovdpPayoutOverrides.toArray(),
       db.loans.toArray(),
       db.loanPayments.orderBy('dueDate').toArray(),
+      db.physicalAssets.toArray(),
+      db.bankTransactions.orderBy('date').toArray(),
       db.netWorthSnapshots.orderBy('date').toArray(),
       getMetaValue<Partial<AppSettings>>(META_KEYS.SETTINGS),
       getMetaValue<CachedFxRatesStore>(META_KEYS.CACHED_FX_RATES),
@@ -249,8 +279,10 @@ export function useFinanceStore(): FinanceStore {
       ovdpPayoutOverrides,
       loans,
       loanPayments,
+      physicalAssets,
+      bankTransactions,
       netWorthSnapshots,
-      settings: { ...DEFAULT_APP_SETTINGS, ...(savedSettings ?? {}) },
+      settings: mergeAppSettings(savedSettings),
       cachedFxRates: cachedFx ?? {},
       cachedStockPrices: normalizeCachedStockPrices(rawStockPrices),
     };
@@ -315,14 +347,18 @@ export function useFinanceStore(): FinanceStore {
     ],
   );
 
+  const defaultDevaluationPct =
+    data.settings.simulatorPrefs?.annualDevaluationPct ?? 5;
+
   const loanSummaries = useMemo(
     () =>
       data.loans.map((loan) =>
         calcLoanSummary(loan, data.loanPayments, {
           currentUsdRate: activeRates.usdUah,
+          annualDepreciationPct: defaultDevaluationPct,
         }),
       ),
-    [data.loans, data.loanPayments, activeRates.usdUah],
+    [data.loans, data.loanPayments, activeRates.usdUah, defaultDevaluationPct],
   );
 
   const autoLoanSummary = useMemo(
@@ -341,6 +377,21 @@ export function useFinanceStore(): FinanceStore {
     [loanSummaries],
   );
 
+  const physicalAssetsSummary = useMemo(
+    () =>
+      calcPhysicalAssetsSummary(
+        data.physicalAssets,
+        activeRates,
+        loanSummaries.map((s) => ({
+          loanId: s.loan.id,
+          loanName: s.loan.name,
+          remainingPrincipalUah: s.loan.isActive ? s.remainingPrincipalUah : 0,
+          remainingPrincipalUsd: s.loan.isActive ? s.remainingPrincipalUsd : 0,
+        })),
+      ),
+    [data.physicalAssets, activeRates, loanSummaries],
+  );
+
   const netWorthSummary = useMemo<NetWorthSummary>(() => {
     const usdRate = new Decimal(activeRates.usdUah);
     const hasUsd = usdRate.gt(0);
@@ -351,11 +402,19 @@ export function useFinanceStore(): FinanceStore {
     const stocksUsd = new Decimal(stockSummary.totalMarketValueUsd);
     const stocksUah = hasUsd ? stocksUsd.mul(usdRate) : new Decimal(0);
 
-    const ovdpUah = new Decimal(ovdpSummary.futurePayoutsUah);
-    const ovdpUsd = new Decimal(ovdpSummary.futurePayoutsUsd);
+    const ovdpUah = new Decimal(ovdpSummary.currentMarketValueUah);
+    const ovdpUsd = hasUsd ? ovdpUah.div(usdRate) : new Decimal(0);
 
-    const totalAssetsUah = cashUah.plus(stocksUah).plus(ovdpUah);
-    const totalAssetsUsd = cashUsd.plus(stocksUsd).plus(ovdpUsd);
+    const liquidAssetsUah = cashUah.plus(stocksUah).plus(ovdpUah);
+    const liquidAssetsUsd = cashUsd.plus(stocksUsd).plus(ovdpUsd);
+
+    const physicalAssetsUah = new Decimal(physicalAssetsSummary.totalValueUah);
+    const physicalAssetsUsd = new Decimal(physicalAssetsSummary.totalValueUsd);
+    const physicalEquityUah = new Decimal(physicalAssetsSummary.totalEquityUah);
+    const physicalEquityUsd = new Decimal(physicalAssetsSummary.totalEquityUsd);
+
+    const totalAssetsUah = liquidAssetsUah.plus(physicalAssetsUah);
+    const totalAssetsUsd = liquidAssetsUsd.plus(physicalAssetsUsd);
 
     let totalDebtUah = new Decimal(0);
     let totalDebtWithInterestUah = new Decimal(0);
@@ -378,6 +437,12 @@ export function useFinanceStore(): FinanceStore {
       stocksUsd: stocksUsd.toNumber(),
       ovdpUah: ovdpUah.toNumber(),
       ovdpUsd: ovdpUsd.toNumber(),
+      liquidAssetsUah: liquidAssetsUah.toNumber(),
+      liquidAssetsUsd: liquidAssetsUsd.toNumber(),
+      physicalAssetsUah: physicalAssetsUah.toNumber(),
+      physicalAssetsUsd: physicalAssetsUsd.toNumber(),
+      physicalEquityUah: physicalEquityUah.toNumber(),
+      physicalEquityUsd: physicalEquityUsd.toNumber(),
       totalAssetsUah: totalAssetsUah.toNumber(),
       totalAssetsUsd: totalAssetsUsd.toNumber(),
       totalDebtUah: totalDebtUah.toNumber(),
@@ -386,7 +451,14 @@ export function useFinanceStore(): FinanceStore {
       netWorthUah: netWorthUah.toNumber(),
       netWorthUsd: netWorthUsd.toNumber(),
     };
-  }, [activeRates.usdUah, cashSummary, stockSummary, ovdpSummary, loanSummaries]);
+  }, [
+    activeRates.usdUah,
+    cashSummary,
+    stockSummary,
+    ovdpSummary,
+    physicalAssetsSummary,
+    loanSummaries,
+  ]);
 
   const runMortgageSimulation = useCallback(
     (overrides?: Partial<MortgageSimulatorInput>): MortgageSimulationResult | null => {
@@ -395,7 +467,8 @@ export function useFinanceStore(): FinanceStore {
       }
       const input: MortgageSimulatorInput = {
         ...DEFAULT_MORTGAGE_SIM_INPUT,
-        startPotUah: ovdpSummary.futurePayoutsUah,
+        annualDevaluationPct: defaultDevaluationPct,
+        startPotUah: ovdpSummary.currentMarketValueUah,
         currentUsdRate: activeRates.usdUah,
         ...overrides,
       };
@@ -414,8 +487,9 @@ export function useFinanceStore(): FinanceStore {
       mortgageLoanSummary,
       autoLoanSummary,
       data.loanPayments,
-      ovdpSummary.futurePayoutsUah,
+      ovdpSummary.currentMarketValueUah,
       activeRates.usdUah,
+      defaultDevaluationPct,
     ],
   );
 
@@ -520,6 +594,16 @@ export function useFinanceStore(): FinanceStore {
     [mutateAndSync],
   );
 
+  const bulkSaveStockTransactions = useCallback(
+    (txs: StockTransaction[]) =>
+      mutateAndSync(async () => {
+        if (txs.length > 0) {
+          await db.stockTransactions.bulkPut(txs);
+        }
+      }),
+    [mutateAndSync],
+  );
+
   const deleteStockTransaction = useCallback(
     (id: string) =>
       mutateAndSync(async () => {
@@ -552,6 +636,16 @@ export function useFinanceStore(): FinanceStore {
     [mutateAndSync],
   );
 
+  const bulkSaveOvdpPurchases = useCallback(
+    (purchases: OvdpPurchase[]) =>
+      mutateAndSync(async () => {
+        if (purchases.length > 0) {
+          await db.ovdpPurchases.bulkPut(purchases);
+        }
+      }),
+    [mutateAndSync],
+  );
+
   const deleteOvdpPurchase = useCallback(
     (id: string) =>
       mutateAndSync(async () => {
@@ -568,10 +662,46 @@ export function useFinanceStore(): FinanceStore {
     [mutateAndSync],
   );
 
+  const bulkSaveOvdpPayoutOverrides = useCallback(
+    (overrides: OvdpPayoutOverride[]) =>
+      mutateAndSync(async () => {
+        if (overrides.length > 0) {
+          await db.ovdpPayoutOverrides.bulkPut(overrides);
+        }
+      }),
+    [mutateAndSync],
+  );
+
   const deleteOvdpPayoutOverride = useCallback(
     (key: OvdpPayoutKey) =>
       mutateAndSync(async () => {
         await db.ovdpPayoutOverrides.delete(key);
+      }),
+    [mutateAndSync],
+  );
+
+  const saveBankTransaction = useCallback(
+    (tx: BankTransaction) =>
+      mutateAndSync(async () => {
+        await db.bankTransactions.put(tx);
+      }),
+    [mutateAndSync],
+  );
+
+  const bulkSaveBankTransactions = useCallback(
+    (txs: BankTransaction[]) =>
+      mutateAndSync(async () => {
+        if (txs.length > 0) {
+          await db.bankTransactions.bulkPut(txs);
+        }
+      }),
+    [mutateAndSync],
+  );
+
+  const deleteBankTransaction = useCallback(
+    (id: string) =>
+      mutateAndSync(async () => {
+        await db.bankTransactions.delete(id);
       }),
     [mutateAndSync],
   );
@@ -591,6 +721,22 @@ export function useFinanceStore(): FinanceStore {
           await db.loans.delete(id);
           await db.loanPayments.where('loanId').equals(id).delete();
         });
+      }),
+    [mutateAndSync],
+  );
+
+  const savePhysicalAsset = useCallback(
+    (asset: PhysicalAsset) =>
+      mutateAndSync(async () => {
+        await db.physicalAssets.put(asset);
+      }),
+    [mutateAndSync],
+  );
+
+  const deletePhysicalAsset = useCallback(
+    (id: string) =>
+      mutateAndSync(async () => {
+        await db.physicalAssets.delete(id);
       }),
     [mutateAndSync],
   );
@@ -698,6 +844,8 @@ export function useFinanceStore(): FinanceStore {
     ovdpPayoutOverrides: data.ovdpPayoutOverrides,
     loans: data.loans,
     loanPayments: data.loanPayments,
+    physicalAssets: data.physicalAssets,
+    bankTransactions: data.bankTransactions,
     netWorthSnapshots: data.netWorthSnapshots,
     settings: data.settings,
     cachedFxRates: data.cachedFxRates,
@@ -707,6 +855,7 @@ export function useFinanceStore(): FinanceStore {
     cashSummary,
     stockSummary,
     ovdpSummary,
+    physicalAssetsSummary,
     loanSummaries,
     autoLoanSummary,
     mortgageLoanSummary,
@@ -733,15 +882,23 @@ export function useFinanceStore(): FinanceStore {
     saveFxTransaction,
     deleteFxTransaction,
     saveStockTransaction,
+    bulkSaveStockTransactions,
     deleteStockTransaction,
     saveOvdpIssue,
     deleteOvdpIssue,
     saveOvdpPurchase,
+    bulkSaveOvdpPurchases,
     deleteOvdpPurchase,
     saveOvdpPayoutOverride,
+    bulkSaveOvdpPayoutOverrides,
     deleteOvdpPayoutOverride,
+    saveBankTransaction,
+    bulkSaveBankTransactions,
+    deleteBankTransaction,
     saveLoan,
     deleteLoan,
+    savePhysicalAsset,
+    deletePhysicalAsset,
     saveLoanPayment,
     bulkSaveLoanPayments,
     markLoanPaymentPaid,

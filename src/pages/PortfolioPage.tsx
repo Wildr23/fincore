@@ -1,6 +1,10 @@
 import {
+  Building2,
+  Car,
   ChevronDown,
   ChevronRight,
+  Edit3,
+  Package,
   Plus,
   RefreshCw,
   Trash2,
@@ -8,7 +12,11 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import type { FinanceStore } from '../hooks/useFinanceStore';
-import type { CurrencyCode } from '../types/finance';
+import type {
+  CurrencyCode,
+  PhysicalAsset,
+  PhysicalAssetCategory,
+} from '../types/finance';
 import {
   createId,
   formatMoney,
@@ -25,10 +33,308 @@ export interface PortfolioPageProps {
   displayCurrency: DisplayCurrency;
 }
 
-type PortfolioSegment = 'cash' | 'stocks';
+type PortfolioSegment = 'cash' | 'assets' | 'stocks';
+
+type OperationKind = 'cash' | 'stocks';
+
+const ASSET_CATEGORY_LABELS: Record<PhysicalAssetCategory, string> = {
+  REAL_ESTATE: 'Нерухомість',
+  VEHICLE: 'Авто',
+  OTHER: 'Інше',
+};
+
+interface PhysicalAssetModalProps {
+  store: FinanceStore;
+  initialAsset?: PhysicalAsset | null;
+  onClose: () => void;
+}
+
+function PhysicalAssetModal({
+  store,
+  initialAsset,
+  onClose,
+}: PhysicalAssetModalProps) {
+  const [name, setName] = useState(initialAsset?.name ?? '');
+  const [category, setCategory] = useState<PhysicalAssetCategory>(
+    initialAsset?.category ?? 'REAL_ESTATE',
+  );
+  const [valuationCurrency, setValuationCurrency] = useState<CurrencyCode>(
+    initialAsset?.valuationCurrency ?? 'USD',
+  );
+  const [estimatedValue, setEstimatedValue] = useState(
+    initialAsset ? String(initialAsset.estimatedValue) : '',
+  );
+  const [areaSqm, setAreaSqm] = useState(
+    initialAsset?.areaSqm !== undefined ? String(initialAsset.areaSqm) : '',
+  );
+  const [annualChangePct, setAnnualChangePct] = useState(
+    initialAsset?.annualChangePct !== undefined
+      ? String(initialAsset.annualChangePct)
+      : '',
+  );
+  const [linkedLoanId, setLinkedLoanId] = useState(
+    initialAsset?.linkedLoanId ?? '',
+  );
+  const [purchaseDate, setPurchaseDate] = useState(
+    initialAsset?.purchaseDate ?? '',
+  );
+  const [notes, setNotes] = useState(initialAsset?.notes ?? '');
+  const [error, setError] = useState<string | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setError(null);
+
+    const cleanName = name.trim();
+    const parsedVal = Number(estimatedValue.replace(',', '.'));
+    const parsedArea = areaSqm.trim()
+      ? Number(areaSqm.replace(',', '.'))
+      : undefined;
+    const parsedChange = annualChangePct.trim()
+      ? Number(annualChangePct.replace(',', '.'))
+      : undefined;
+
+    if (!cleanName) {
+      setError('Вкажіть назву активу (наприклад, Квартира або Suzuki).');
+      return;
+    }
+    if (!Number.isFinite(parsedVal) || parsedVal <= 0) {
+      setError('Вкажіть оціночну вартість більше 0.');
+      return;
+    }
+    if (
+      parsedArea !== undefined &&
+      (!Number.isFinite(parsedArea) || parsedArea <= 0)
+    ) {
+      setError('Площа має бути числом більше 0.');
+      return;
+    }
+    if (parsedChange !== undefined && !Number.isFinite(parsedChange)) {
+      setError('Вкажіть коректний річний % зміни вартості.');
+      return;
+    }
+
+    setIsSaving(true);
+    try {
+      await store.savePhysicalAsset({
+        id: initialAsset?.id ?? createId('asset'),
+        name: cleanName,
+        category,
+        valuationCurrency,
+        estimatedValue: parsedVal,
+        areaSqm: parsedArea,
+        annualChangePct: parsedChange,
+        linkedLoanId: linkedLoanId || undefined,
+        purchaseDate: purchaseDate || undefined,
+        notes: notes.trim() || undefined,
+      });
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Помилка збереження майна');
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="asset-modal-title"
+    >
+      <div className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex items-center justify-between">
+          <h2
+            id="asset-modal-title"
+            className="text-lg font-semibold text-slate-900 dark:text-white"
+          >
+            {initialAsset ? 'Редагувати майно' : 'Додати майно'}
+          </h2>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Закрити"
+            className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
+          >
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+
+        <form onSubmit={(e) => void handleSubmit(e)} className="mt-4 space-y-3.5">
+          <div className="grid grid-cols-2 gap-3">
+            <label className="block">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                Назва
+              </span>
+              <input
+                type="text"
+                placeholder="Квартира єОселя / Suzuki"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                required
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+              />
+            </label>
+
+            <label className="block">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                Категорія
+              </span>
+              <select
+                value={category}
+                onChange={(e) =>
+                  setCategory(e.target.value as PhysicalAssetCategory)
+                }
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+              >
+                <option value="REAL_ESTATE">Нерухомість</option>
+                <option value="VEHICLE">Авто</option>
+                <option value="OTHER">Інше</option>
+              </select>
+            </label>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <label className="block">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                Валюта оцінки
+              </span>
+              <select
+                value={valuationCurrency}
+                onChange={(e) =>
+                  setValuationCurrency(e.target.value as CurrencyCode)
+                }
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+              >
+                <option value="USD">USD ($)</option>
+                <option value="UAH">UAH (₴)</option>
+                <option value="EUR">EUR (€)</option>
+              </select>
+            </label>
+
+            <label className="block">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                Оціночна вартість
+              </span>
+              <input
+                type="number"
+                step="any"
+                min="0"
+                placeholder="85000"
+                value={estimatedValue}
+                onChange={(e) => setEstimatedValue(e.target.value)}
+                required
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white tabular-nums"
+              />
+            </label>
+          </div>
+
+          <label className="block">
+            <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+              Пов’язаний кредит / розстрочка (опційно)
+            </span>
+            <select
+              value={linkedLoanId}
+              onChange={(e) => setLinkedLoanId(e.target.value)}
+              className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+            >
+              <option value="">Без кредиту (100% власний капітал)</option>
+              {store.loans.map((l) => (
+                <option key={l.id} value={l.id}>
+                  {l.name} ({l.currency ?? 'UAH'})
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <div className="grid grid-cols-3 gap-2.5">
+            <label className="block">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                Площа (м²)
+              </span>
+              <input
+                type="number"
+                step="any"
+                min="0"
+                placeholder="61"
+                value={areaSqm}
+                onChange={(e) => setAreaSqm(e.target.value)}
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white tabular-nums"
+              />
+            </label>
+
+            <label className="block">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                Зміна/рік (%)
+              </span>
+              <input
+                type="number"
+                step="any"
+                placeholder="-8"
+                value={annualChangePct}
+                onChange={(e) => setAnnualChangePct(e.target.value)}
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white tabular-nums"
+              />
+            </label>
+
+            <label className="block">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                Дата купівлі
+              </span>
+              <input
+                type="date"
+                value={purchaseDate}
+                onChange={(e) => setPurchaseDate(e.target.value)}
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-2 py-2 text-xs text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+              />
+            </label>
+          </div>
+
+          <label className="block">
+            <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+              Нотатки
+            </span>
+            <input
+              type="text"
+              placeholder="Опційно…"
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+            />
+          </label>
+
+          {error && (
+            <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+              {error}
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="min-h-[44px] rounded-xl border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+            >
+              Скасувати
+            </button>
+            <button
+              type="submit"
+              disabled={isSaving}
+              className="min-h-[44px] rounded-xl bg-emerald-600 px-5 py-2 text-sm font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-60"
+            >
+              {isSaving ? 'Збереження…' : 'Зберегти'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
 
 interface OperationModalProps {
-  initialKind: PortfolioSegment;
+  initialKind: OperationKind;
   store: FinanceStore;
   onClose: () => void;
 }
@@ -38,7 +344,7 @@ function AddOperationModal({
   store,
   onClose,
 }: OperationModalProps) {
-  const [kind, setKind] = useState<PortfolioSegment>(initialKind);
+  const [kind, setKind] = useState<OperationKind>(initialKind);
   const [date, setDate] = useState<string>(() => getTodayIsoDate());
   const [direction, setDirection] = useState<'buy' | 'sell'>('buy');
 
@@ -463,18 +769,85 @@ export function PortfolioPage({ store, displayCurrency }: PortfolioPageProps) {
   const {
     cashSummary,
     stockSummary,
+    physicalAssetsSummary,
     fxTransactions,
     stockTransactions,
     activeRates,
     isRefreshingQuotes,
     refreshStockPrices,
+    saveStockTransaction,
+    bulkSaveStockTransactions,
     deleteFxTransaction,
     deleteStockTransaction,
+    deletePhysicalAsset,
   } = store;
 
   const [segment, setSegment] = useState<PortfolioSegment>('cash');
   const [showClosed, setShowClosed] = useState(false);
   const [showAddModal, setShowAddModal] = useState(false);
+  const [showAssetModal, setShowAssetModal] = useState(false);
+  const [editingAsset, setEditingAsset] = useState<PhysicalAsset | null>(null);
+  const [isClosingStocks, setIsClosingStocks] = useState(false);
+
+  const handleClosePosition = async (
+    ticker: string,
+    shares: number,
+    closePriceUsd: number,
+    exchange?: string,
+  ) => {
+    if (
+      !window.confirm(
+        `Закрити позицію ${ticker} (${formatNumber(shares, shares % 1 === 0 ? 0 : 4)} шт. по ${formatMoney(closePriceUsd, 'USD', 2)})?`,
+      )
+    ) {
+      return;
+    }
+    setIsClosingStocks(true);
+    try {
+      await saveStockTransaction({
+        id: createId('stk'),
+        date: getTodayIsoDate(),
+        ticker,
+        exchange,
+        shares: -shares,
+        priceUsd: closePriceUsd,
+        feeUsd: 0,
+        comment: 'Закриття позиції',
+      });
+    } finally {
+      setIsClosingStocks(false);
+    }
+  };
+
+  const handleCloseAllPositions = async () => {
+    if (stockSummary.activeHoldings.length === 0) {
+      return;
+    }
+    if (
+      !window.confirm(
+        `Закрити всі активні позиції (${stockSummary.activeHoldings.length}) за поточною/середньою ціною?`,
+      )
+    ) {
+      return;
+    }
+    setIsClosingStocks(true);
+    try {
+      const today = getTodayIsoDate();
+      const closeTxs = stockSummary.activeHoldings.map((h) => ({
+        id: createId('stk'),
+        date: today,
+        ticker: h.ticker,
+        exchange: h.exchange,
+        shares: -h.shares,
+        priceUsd: h.currentPriceUsd ?? h.avgCostPerShareUsd,
+        feeUsd: 0,
+        comment: 'Закриття всіх позицій',
+      }));
+      await bulkSaveStockTransactions(closeTxs);
+    } finally {
+      setIsClosingStocks(false);
+    }
+  };
 
   const sortedFxTx = useMemo(
     () => [...fxTransactions].sort((a, b) => b.date.localeCompare(a.date)),
@@ -508,7 +881,20 @@ export function PortfolioPage({ store, displayCurrency }: PortfolioPageProps) {
                 : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
             }`}
           >
-            Готівка (USD/EUR)
+            Готівка
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={segment === 'assets'}
+            onClick={() => setSegment('assets')}
+            className={`min-h-[40px] rounded-lg px-4 py-1.5 text-sm font-semibold transition ${
+              segment === 'assets'
+                ? 'bg-emerald-600 text-white shadow-xs'
+                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
+            }`}
+          >
+            Майно ({physicalAssetsSummary.items.length})
           </button>
           <button
             type="button"
@@ -542,14 +928,28 @@ export function PortfolioPage({ store, displayCurrency }: PortfolioPageProps) {
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={() => setShowAddModal(true)}
-            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white shadow-xs transition hover:bg-emerald-500"
-          >
-            <Plus className="h-4 w-4" />
-            <span>Операція</span>
-          </button>
+          {segment === 'assets' ? (
+            <button
+              type="button"
+              onClick={() => {
+                setEditingAsset(null);
+                setShowAssetModal(true);
+              }}
+              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white shadow-xs transition hover:bg-emerald-500"
+            >
+              <Plus className="h-4 w-4" />
+              <span>Додати майно</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setShowAddModal(true)}
+              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white shadow-xs transition hover:bg-emerald-500"
+            >
+              <Plus className="h-4 w-4" />
+              <span>Операція</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -677,7 +1077,236 @@ export function PortfolioPage({ store, displayCurrency }: PortfolioPageProps) {
         </div>
       )}
 
-      {/* Segment 2: Stocks / ETF */}
+      {/* Segment 2: Physical Assets (Майно) */}
+      {segment === 'assets' && (
+        <div className="space-y-5">
+          {/* Assets Summary KPIs */}
+          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-3">
+            <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
+              <div className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                Оціночна вартість майна
+              </div>
+              <div className="mt-1.5 text-2xl font-bold text-slate-900 dark:text-white tabular-nums">
+                {formatMoney(
+                  pickVal(
+                    physicalAssetsSummary.totalValueUah,
+                    physicalAssetsSummary.totalValueUsd,
+                  ),
+                  displayCurrency,
+                  0,
+                )}
+              </div>
+              <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                ≈{' '}
+                {formatMoney(
+                  displayCurrency === 'UAH'
+                    ? physicalAssetsSummary.totalValueUsd
+                    : physicalAssetsSummary.totalValueUah,
+                  displayCurrency === 'UAH' ? 'USD' : 'UAH',
+                  0,
+                )}
+              </div>
+            </div>
+
+            <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
+              <div className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                Пов’язані борги
+              </div>
+              <div className="mt-1.5 text-2xl font-bold text-rose-600 dark:text-rose-400 tabular-nums">
+                {formatMoney(
+                  pickVal(
+                    physicalAssetsSummary.totalLinkedDebtUah,
+                    physicalAssetsSummary.totalLinkedDebtUsd,
+                  ),
+                  displayCurrency,
+                  0,
+                )}
+              </div>
+              <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                ≈{' '}
+                {formatMoney(
+                  displayCurrency === 'UAH'
+                    ? physicalAssetsSummary.totalLinkedDebtUsd
+                    : physicalAssetsSummary.totalLinkedDebtUah,
+                  displayCurrency === 'UAH' ? 'USD' : 'UAH',
+                  0,
+                )}
+              </div>
+            </div>
+
+            <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/8 p-4 shadow-xs dark:bg-emerald-500/12">
+              <div className="text-xs font-semibold uppercase tracking-wide text-emerald-700 dark:text-emerald-300">
+                Власний капітал (Equity)
+              </div>
+              <div className="mt-1.5 text-2xl font-bold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                {formatMoney(
+                  pickVal(
+                    physicalAssetsSummary.totalEquityUah,
+                    physicalAssetsSummary.totalEquityUsd,
+                  ),
+                  displayCurrency,
+                  0,
+                )}
+              </div>
+              <div className="mt-1 text-xs text-emerald-700/80 dark:text-emerald-300/80 tabular-nums">
+                ≈{' '}
+                {formatMoney(
+                  displayCurrency === 'UAH'
+                    ? physicalAssetsSummary.totalEquityUsd
+                    : physicalAssetsSummary.totalEquityUah,
+                  displayCurrency === 'UAH' ? 'USD' : 'UAH',
+                  0,
+                )}
+              </div>
+            </div>
+          </div>
+
+          {physicalAssetsSummary.items.length === 0 ? (
+            <section className="rounded-2xl border border-dashed border-slate-300 bg-white/70 p-10 text-center dark:border-slate-700 dark:bg-slate-900/50">
+              <p className="text-sm text-slate-500 dark:text-slate-400">
+                Фізичних активів ще немає. Додайте квартиру, авто чи інше майно, щоб бачити власний капітал (Equity) і загальний Net Worth.
+              </p>
+            </section>
+          ) : (
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              {physicalAssetsSummary.items.map((item) => {
+                const { asset } = item;
+                const Icon =
+                  asset.category === 'REAL_ESTATE'
+                    ? Building2
+                    : asset.category === 'VEHICLE'
+                      ? Car
+                      : Package;
+                return (
+                  <article
+                    key={asset.id}
+                    className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900"
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-start gap-3">
+                        <div className="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-indigo-500/12 text-indigo-600 dark:text-indigo-400">
+                          <Icon className="h-5 w-5" />
+                        </div>
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+                              {asset.name}
+                            </h3>
+                            <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                              {ASSET_CATEGORY_LABELS[asset.category]}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 flex flex-wrap gap-x-3 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                            {asset.areaSqm !== undefined && (
+                              <span>{formatNumber(asset.areaSqm, 1)} м²</span>
+                            )}
+                            {asset.annualChangePct !== undefined && (
+                              <span>
+                                {formatPercent(asset.annualChangePct, 1, true)}/рік
+                              </span>
+                            )}
+                            {asset.purchaseDate && (
+                              <span>Куплено {formatShortDate(asset.purchaseDate)}</span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingAsset(asset);
+                            setShowAssetModal(true);
+                          }}
+                          aria-label="Редагувати майно"
+                          className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                        >
+                          <Edit3 className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (window.confirm(`Видалити «${asset.name}»?`)) {
+                              void deletePhysicalAsset(asset.id);
+                            }
+                          }}
+                          aria-label="Видалити майно"
+                          className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 transition hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="mt-4 grid grid-cols-3 gap-2.5 rounded-xl bg-slate-50/80 p-3 text-xs dark:bg-slate-800/50">
+                      <div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Оцінка
+                        </div>
+                        <div className="mt-0.5 font-bold text-slate-900 dark:text-white tabular-nums">
+                          {formatMoney(item.valueUsd, 'USD', 0)}
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                          {formatMoney(item.valueUah, 'UAH', 0)}
+                        </div>
+                      </div>
+
+                      <div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Залишок боргу
+                        </div>
+                        <div className="mt-0.5 font-bold text-rose-600 dark:text-rose-400 tabular-nums">
+                          {formatMoney(item.linkedDebtUsd, 'USD', 0)}
+                        </div>
+                        <div className="truncate text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                          {item.linkedLoanName
+                            ? item.linkedLoanName
+                            : formatMoney(item.linkedDebtUah, 'UAH', 0)}
+                        </div>
+                      </div>
+
+                      <div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Власний капітал
+                        </div>
+                        <div
+                          className={`mt-0.5 font-bold tabular-nums ${
+                            item.equityUah >= 0
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-rose-600 dark:text-rose-400'
+                          }`}
+                        >
+                          {formatMoney(item.equityUsd, 'USD', 0)}
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                          {formatMoney(item.equityUah, 'UAH', 0)} (
+                          {formatPercent(item.equityPct, 0)})
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                      <div
+                        className="h-full rounded-full bg-emerald-500 transition-all"
+                        style={{ width: `${item.equityPct}%` }}
+                      />
+                    </div>
+
+                    {asset.notes && (
+                      <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
+                        {asset.notes}
+                      </p>
+                    )}
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Segment 3: Stocks / ETF */}
       {segment === 'stocks' && (
         <div className="space-y-5">
           {/* Stocks Summary KPIs */}
@@ -740,10 +1369,21 @@ export function PortfolioPage({ store, displayCurrency }: PortfolioPageProps) {
 
           {/* Active Holdings */}
           <section className="rounded-2xl border border-slate-200 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900">
-            <div className="border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
               <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
                 Активні позиції ({stockSummary.activeHoldings.length})
               </h2>
+              {stockSummary.activeHoldings.length > 0 && (
+                <button
+                  type="button"
+                  disabled={isClosingStocks}
+                  onClick={() => void handleCloseAllPositions()}
+                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1 text-xs font-semibold text-rose-700 transition hover:bg-rose-500/20 disabled:opacity-60 dark:text-rose-300"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  <span>Закрити всі позиції</span>
+                </button>
+              )}
             </div>
 
             {stockSummary.activeHoldings.length === 0 ? (
@@ -761,6 +1401,7 @@ export function PortfolioPage({ store, displayCurrency }: PortfolioPageProps) {
                       <th className="px-4 py-3 font-semibold">Поточна</th>
                       <th className="px-4 py-3 font-semibold">Вартість</th>
                       <th className="px-4 py-3 font-semibold">P&amp;L</th>
+                      <th className="px-4 py-3 text-right font-semibold">Дії</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -816,6 +1457,23 @@ export function PortfolioPage({ store, displayCurrency }: PortfolioPageProps) {
                           <div className="text-[11px] opacity-80">
                             {formatPercent(h.unrealizedPnlPct, 1, true)}
                           </div>
+                        </td>
+                        <td className="whitespace-nowrap px-4 py-3 text-right">
+                          <button
+                            type="button"
+                            disabled={isClosingStocks}
+                            onClick={() =>
+                              void handleClosePosition(
+                                h.ticker,
+                                h.shares,
+                                h.currentPriceUsd ?? h.avgCostPerShareUsd,
+                                h.exchange,
+                              )
+                            }
+                            className="inline-flex min-h-[32px] items-center rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 transition hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-700 disabled:opacity-60 dark:border-slate-700 dark:text-slate-300 dark:hover:text-rose-300"
+                          >
+                            Закрити позицію
+                          </button>
                         </td>
                       </tr>
                     ))}
@@ -967,9 +1625,21 @@ export function PortfolioPage({ store, displayCurrency }: PortfolioPageProps) {
       {/* Add Operation Modal */}
       {showAddModal && (
         <AddOperationModal
-          initialKind={segment}
+          initialKind={segment === 'stocks' ? 'stocks' : 'cash'}
           store={store}
           onClose={() => setShowAddModal(false)}
+        />
+      )}
+
+      {/* Add / Edit Physical Asset Modal */}
+      {showAssetModal && (
+        <PhysicalAssetModal
+          store={store}
+          initialAsset={editingAsset}
+          onClose={() => {
+            setShowAssetModal(false);
+            setEditingAsset(null);
+          }}
         />
       )}
     </div>

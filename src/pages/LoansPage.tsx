@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   Calendar,
   Car,
   Check,
@@ -8,12 +9,19 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Trash2,
   TrendingDown,
   X,
 } from 'lucide-react';
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import type { FinanceStore } from '../hooks/useFinanceStore';
-import type { Loan, LoanPayment, LoanType } from '../types/finance';
+import type {
+  Loan,
+  LoanCurrency,
+  LoanPayment,
+  LoanScheduleType,
+  LoanType,
+} from '../types/finance';
 import {
   createId,
   formatMoney,
@@ -23,7 +31,13 @@ import {
   formatShortDate,
   type DisplayCurrency,
 } from '../utils/format';
-import { getTodayIsoDate, type LoanPaymentAnalysis } from '../utils/loanCalc';
+import {
+  addMonthsIso,
+  calcLoanSummary,
+  generateLoanSchedule,
+  getTodayIsoDate,
+  type LoanPaymentAnalysis,
+} from '../utils/loanCalc';
 
 export interface LoansPageProps {
   store: FinanceStore;
@@ -94,12 +108,25 @@ function MarkPaymentPaidModal({
     };
   }, [payment.actualUsdRate, payment.dueDate, store]);
 
+  const isUsdLoan = (loan.currency ?? 'UAH') === 'USD';
+  const nativeCurrency: LoanCurrency = isUsdLoan ? 'USD' : 'UAH';
   const parsedRate = Number(usdRate.replace(',', '.'));
   const hasValidRate = Number.isFinite(parsedRate) && parsedRate > 0;
-  const appliedUsd = hasValidRate ? payment.totalPaymentUah / parsedRate : 0;
+  const appliedUsd = isUsdLoan
+    ? payment.totalPaymentUah
+    : hasValidRate
+      ? payment.totalPaymentUah / parsedRate
+      : 0;
+  const appliedUah = isUsdLoan
+    ? hasValidRate
+      ? payment.totalPaymentUah * parsedRate
+      : 0
+    : payment.totalPaymentUah;
   const baseUsd =
-    loan.baseUsdRate > 0 ? payment.totalPaymentUah / loan.baseUsdRate : 0;
-  const previewSavingsUsd = hasValidRate ? baseUsd - appliedUsd : 0;
+    !isUsdLoan && loan.baseUsdRate > 0
+      ? payment.totalPaymentUah / loan.baseUsdRate
+      : 0;
+  const previewSavingsUsd = !isUsdLoan && hasValidRate ? baseUsd - appliedUsd : 0;
 
   const handleConfirm = async (e: FormEvent) => {
     e.preventDefault();
@@ -174,16 +201,16 @@ function MarkPaymentPaidModal({
           <div className="mt-1.5 flex items-center justify-between">
             <span className="text-slate-500 dark:text-slate-400">Сума платежу:</span>
             <span className="text-sm font-bold text-slate-900 dark:text-white tabular-nums">
-              {formatMoney(payment.totalPaymentUah, 'UAH', 2)}
+              {formatMoney(payment.totalPaymentUah, nativeCurrency, 2)}
             </span>
           </div>
           <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
             <span>Тіло / Відсотки:</span>
             <span>
-              {formatMoney(payment.principalUah, 'UAH', 0)} /{' '}
-              {formatMoney(payment.interestUah, 'UAH', 0)}
+              {formatMoney(payment.principalUah, nativeCurrency, 0)} /{' '}
+              {formatMoney(payment.interestUah, nativeCurrency, 0)}
               {payment.commissionUah > 0
-                ? ` + ком. ${formatMoney(payment.commissionUah, 'UAH', 0)}`
+                ? ` + ком. ${formatMoney(payment.commissionUah, nativeCurrency, 0)}`
                 : ''}
             </span>
           </div>
@@ -222,26 +249,44 @@ function MarkPaymentPaidModal({
             <div className="grid grid-cols-2 gap-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs dark:border-slate-800 dark:bg-slate-800/40">
               <div>
                 <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Еквівалент у $
+                  {isUsdLoan ? 'Еквівалент у ₴' : 'Еквівалент у $'}
                 </div>
                 <div className="mt-0.5 text-sm font-bold text-slate-900 dark:text-white tabular-nums">
-                  {formatMoney(appliedUsd, 'USD', 2)}
+                  {isUsdLoan
+                    ? formatMoney(appliedUah, 'UAH', 0)
+                    : formatMoney(appliedUsd, 'USD', 2)}
                 </div>
               </div>
-              <div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Економія від курсу ({formatRate(loan.baseUsdRate)})
+              {isUsdLoan ? (
+                <div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Валютний ризик (vs {formatRate(loan.baseUsdRate)})
+                  </div>
+                  <div className="mt-0.5 text-sm font-bold text-amber-600 dark:text-amber-400 tabular-nums">
+                    {formatMoney(
+                      payment.totalPaymentUah * (parsedRate - loan.baseUsdRate),
+                      'UAH',
+                      0,
+                      true,
+                    )}
+                  </div>
                 </div>
-                <div
-                  className={`mt-0.5 text-sm font-bold tabular-nums ${
-                    previewSavingsUsd >= 0
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : 'text-rose-600 dark:text-rose-400'
-                  }`}
-                >
-                  {formatMoney(previewSavingsUsd, 'USD', 2, true)}
+              ) : (
+                <div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Економія від курсу ({formatRate(loan.baseUsdRate)})
+                  </div>
+                  <div
+                    className={`mt-0.5 text-sm font-bold tabular-nums ${
+                      previewSavingsUsd >= 0
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-rose-600 dark:text-rose-400'
+                    }`}
+                  >
+                    {formatMoney(previewSavingsUsd, 'USD', 2, true)}
+                  </div>
                 </div>
-              </div>
+              )}
             </div>
           )}
 
@@ -299,55 +344,17 @@ interface NewLoanModalProps {
   onClose: () => void;
 }
 
-function addMonthsIso(isoDate: string, monthsToAdd: number): string {
-  const [y, m, d] = isoDate.split('-').map(Number);
-  const dt = new Date(Date.UTC(y, m - 1 + monthsToAdd, d));
-  return dt.toISOString().slice(0, 10);
-}
-
-function generateAnnuitySchedule(
-  loanId: string,
-  principalUah: number,
-  annualRatePct: number,
-  termMonths: number,
-  firstPaymentDate: string,
-): LoanPayment[] {
-  const payments: LoanPayment[] = [];
-  const monthlyRate = annualRatePct / 100 / 12;
-  const annuityPayment =
-    monthlyRate > 0
-      ? (principalUah * monthlyRate) / (1 - Math.pow(1 + monthlyRate, -termMonths))
-      : principalUah / termMonths;
-
-  let remaining = principalUah;
-
-  for (let i = 1; i <= termMonths; i += 1) {
-    const interest = remaining * monthlyRate;
-    const principal =
-      i === termMonths ? remaining : Math.min(remaining, Math.max(0, annuityPayment - interest));
-    const total = principal + interest;
-    remaining = Math.max(0, remaining - principal);
-
-    payments.push({
-      id: `${loanId}-p-${i}`,
-      loanId,
-      paymentNumber: i,
-      dueDate: addMonthsIso(firstPaymentDate, i - 1),
-      principalUah: Math.round(principal * 100) / 100,
-      interestUah: Math.round(interest * 100) / 100,
-      commissionUah: 0,
-      totalPaymentUah: Math.round(total * 100) / 100,
-      remainingBalanceUah: Math.round(remaining * 100) / 100,
-      isPaid: false,
-    });
-  }
-
-  return payments;
+interface CustomScheduleDraftRow {
+  dueDate: string;
+  principal: string;
+  interest: string;
+  commission: string;
 }
 
 function NewLoanModal({ store, onCreated, onClose }: NewLoanModalProps) {
   const [name, setName] = useState('');
   const [type, setType] = useState<LoanType>('MORTGAGE');
+  const [currency, setCurrency] = useState<LoanCurrency>('UAH');
   const [contractNumber, setContractNumber] = useState('');
   const [contractDate, setContractDate] = useState(() => getTodayIsoDate());
   const [totalAssetCostUah, setTotalAssetCostUah] = useState('');
@@ -357,10 +364,40 @@ function NewLoanModal({ store, onCreated, onClose }: NewLoanModalProps) {
     String(store.activeRates.usdUah),
   );
   const [rateInitialPct, setRateInitialPct] = useState('7');
+  const [monthlyFeePct, setMonthlyFeePct] = useState('0');
   const [termMonths, setTermMonths] = useState('24');
-  const [generateSchedule, setGenerateSchedule] = useState(true);
+  const [scheduleMode, setScheduleMode] = useState<'auto' | 'custom'>('auto');
+  const [scheduleType, setScheduleType] =
+    useState<LoanScheduleType>('ANNUITY');
+  const [customRows, setCustomRows] = useState<CustomScheduleDraftRow[]>(() => [
+    {
+      dueDate: addMonthsIso(getTodayIsoDate(), 1),
+      principal: '',
+      interest: '0',
+      commission: '0',
+    },
+  ]);
+  const [linkedAssetId, setLinkedAssetId] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
+
+  const currSym = currency === 'USD' ? '$' : '₴';
+
+  const handleAddCustomRow = () => {
+    setCustomRows((prev) => {
+      const lastDate =
+        prev.length > 0 ? prev[prev.length - 1]!.dueDate : contractDate;
+      return [
+        ...prev,
+        {
+          dueDate: addMonthsIso(lastDate, 1),
+          principal: prev[prev.length - 1]?.principal ?? '',
+          interest: '0',
+          commission: '0',
+        },
+      ];
+    });
+  };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -373,11 +410,15 @@ function NewLoanModal({ store, onCreated, onClose }: NewLoanModalProps) {
       (totalAssetCostUah || String(parsedPrincipal + parsedDown)).replace(',', '.'),
     );
     const parsedBaseRate = Number(baseUsdRate.replace(',', '.'));
-    const parsedRatePct = Number(rateInitialPct.replace(',', '.'));
+    const parsedRatePct =
+      scheduleType === 'FIXED_EQUAL'
+        ? 0
+        : Number(rateInitialPct.replace(',', '.'));
+    const parsedFeePct = Number((monthlyFeePct || '0').replace(',', '.'));
     const parsedTerm = Number(termMonths);
 
     if (!cleanName) {
-      setError('Вкажіть назву кредиту (наприклад, єОселя або Автокредит).');
+      setError('Вкажіть назву кредиту (наприклад, Розстрочка ЖК або Автокредит).');
       return;
     }
     if (!Number.isFinite(parsedPrincipal) || parsedPrincipal <= 0) {
@@ -393,7 +434,7 @@ function NewLoanModal({ store, onCreated, onClose }: NewLoanModalProps) {
       return;
     }
     if (
-      generateSchedule &&
+      scheduleMode === 'auto' &&
       (!Number.isInteger(parsedTerm) || parsedTerm < 1 || parsedTerm > 360)
     ) {
       setError('Термін для генерації графіка має бути від 1 до 360 місяців.');
@@ -407,6 +448,7 @@ function NewLoanModal({ store, onCreated, onClose }: NewLoanModalProps) {
         id: loanId,
         name: cleanName,
         type,
+        currency,
         contractNumber: contractNumber.trim() || '—',
         contractDate,
         totalAssetCostUah: Number.isFinite(parsedAsset) ? parsedAsset : parsedPrincipal,
@@ -419,16 +461,50 @@ function NewLoanModal({ store, onCreated, onClose }: NewLoanModalProps) {
 
       await store.saveLoan(newLoan);
 
-      if (generateSchedule) {
+      if (scheduleMode === 'auto') {
         const firstDueDate = addMonthsIso(contractDate, 1);
-        const schedule = generateAnnuitySchedule(
+        const schedule = generateLoanSchedule({
           loanId,
-          parsedPrincipal,
-          parsedRatePct,
-          parsedTerm,
-          firstDueDate,
-        );
+          principal: parsedPrincipal,
+          annualRatePct: parsedRatePct,
+          monthlyFeePct: Number.isFinite(parsedFeePct) ? parsedFeePct : 0,
+          termMonths: parsedTerm,
+          firstPaymentDate: firstDueDate,
+          scheduleType,
+        });
         await store.bulkSaveLoanPayments(schedule);
+      } else {
+        const built: LoanPayment[] = [];
+        let remaining = parsedPrincipal;
+        const validRows = customRows.filter((r) => r.dueDate);
+        validRows.forEach((r, idx) => {
+          const p = Math.max(0, Number(r.principal.replace(',', '.')) || 0);
+          const intr = Math.max(0, Number(r.interest.replace(',', '.')) || 0);
+          const comm = Math.max(0, Number(r.commission.replace(',', '.')) || 0);
+          remaining = Math.max(0, remaining - p);
+          built.push({
+            id: `${loanId}-p-${idx + 1}`,
+            loanId,
+            paymentNumber: idx + 1,
+            dueDate: r.dueDate,
+            principalUah: Math.round(p * 100) / 100,
+            interestUah: Math.round(intr * 100) / 100,
+            commissionUah: Math.round(comm * 100) / 100,
+            totalPaymentUah: Math.round((p + intr + comm) * 100) / 100,
+            remainingBalanceUah: Math.round(remaining * 100) / 100,
+            isPaid: false,
+          });
+        });
+        if (built.length > 0) {
+          await store.bulkSaveLoanPayments(built);
+        }
+      }
+
+      if (linkedAssetId) {
+        const asset = store.physicalAssets.find((a) => a.id === linkedAssetId);
+        if (asset) {
+          await store.savePhysicalAsset({ ...asset, linkedLoanId: loanId });
+        }
       }
 
       onCreated(loanId);
@@ -447,13 +523,13 @@ function NewLoanModal({ store, onCreated, onClose }: NewLoanModalProps) {
       aria-modal="true"
       aria-labelledby="new-loan-title"
     >
-      <div className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+      <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
         <div className="flex items-center justify-between">
           <h2
             id="new-loan-title"
             className="text-lg font-semibold text-slate-900 dark:text-white"
           >
-            Новий кредит
+            Новий кредит / розстрочка
           </h2>
           <button
             type="button"
@@ -466,6 +542,32 @@ function NewLoanModal({ store, onCreated, onClose }: NewLoanModalProps) {
         </div>
 
         <form onSubmit={(e) => void handleSubmit(e)} className="mt-4 space-y-3.5">
+          {/* Currency Switcher */}
+          <div className="grid grid-cols-2 rounded-xl bg-slate-100 p-1 dark:bg-slate-800">
+            <button
+              type="button"
+              onClick={() => setCurrency('UAH')}
+              className={`min-h-[36px] rounded-lg text-xs font-semibold transition ${
+                currency === 'UAH'
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-white'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              ₴ Гривня (UAH)
+            </button>
+            <button
+              type="button"
+              onClick={() => setCurrency('USD')}
+              className={`min-h-[36px] rounded-lg text-xs font-semibold transition ${
+                currency === 'USD'
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-white'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              $ Долар (USD, розстрочка)
+            </button>
+          </div>
+
           <div className="grid grid-cols-2 gap-3">
             <label className="block">
               <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
@@ -473,7 +575,7 @@ function NewLoanModal({ store, onCreated, onClose }: NewLoanModalProps) {
               </span>
               <input
                 type="text"
-                placeholder="єОселя / Suzuki"
+                placeholder={currency === 'USD' ? 'Розстрочка ЖК (2022)' : 'єОселя / Suzuki'}
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 required
@@ -490,7 +592,7 @@ function NewLoanModal({ store, onCreated, onClose }: NewLoanModalProps) {
                 onChange={(e) => setType(e.target.value as LoanType)}
                 className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
               >
-                <option value="MORTGAGE">Іпотека</option>
+                <option value="MORTGAGE">Іпотека / Нерухомість</option>
                 <option value="AUTO">Автокредит</option>
               </select>
             </label>
@@ -527,13 +629,13 @@ function NewLoanModal({ store, onCreated, onClose }: NewLoanModalProps) {
           <div className="grid grid-cols-2 gap-3">
             <label className="block">
               <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
-                Тіло кредиту (₴)
+                Тіло кредиту ({currSym})
               </span>
               <input
                 type="number"
                 step="any"
                 min="0"
-                placeholder="1000000"
+                placeholder={currency === 'USD' ? '30000' : '1000000'}
                 value={principalUah}
                 onChange={(e) => setPrincipalUah(e.target.value)}
                 required
@@ -560,7 +662,7 @@ function NewLoanModal({ store, onCreated, onClose }: NewLoanModalProps) {
           <div className="grid grid-cols-2 gap-3">
             <label className="block">
               <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
-                Вартість активу (₴, опційно)
+                Вартість активу ({currSym}, опційно)
               </span>
               <input
                 type="number"
@@ -575,7 +677,7 @@ function NewLoanModal({ store, onCreated, onClose }: NewLoanModalProps) {
 
             <label className="block">
               <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
-                Перший внесок (₴)
+                Перший внесок ({currSym})
               </span>
               <input
                 type="number"
@@ -588,48 +690,204 @@ function NewLoanModal({ store, onCreated, onClose }: NewLoanModalProps) {
             </label>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          {store.physicalAssets.length > 0 && (
             <label className="block">
               <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
-                Ставка (% річних)
+                Пов’язати з майном (опційно)
               </span>
-              <input
-                type="number"
-                step="any"
-                min="0"
-                value={rateInitialPct}
-                onChange={(e) => setRateInitialPct(e.target.value)}
-                required
-                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white tabular-nums"
-              />
+              <select
+                value={linkedAssetId}
+                onChange={(e) => setLinkedAssetId(e.target.value)}
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+              >
+                <option value="">Не пов’язувати</option>
+                {store.physicalAssets.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name}
+                  </option>
+                ))}
+              </select>
             </label>
+          )}
 
-            <label className="block">
-              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
-                Термін (місяців)
+          {/* Schedule Mode Switcher */}
+          <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-800/40">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                Графік платежів
               </span>
-              <input
-                type="number"
-                step="1"
-                min="1"
-                max="360"
-                disabled={!generateSchedule}
-                value={termMonths}
-                onChange={(e) => setTermMonths(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-white tabular-nums"
-              />
-            </label>
+              <div className="inline-flex rounded-lg bg-slate-200/80 p-0.5 text-[11px] font-semibold dark:bg-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setScheduleMode('auto')}
+                  className={`rounded-md px-2.5 py-1 transition ${
+                    scheduleMode === 'auto'
+                      ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-white'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  Автогенерація
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setScheduleMode('custom')}
+                  className={`rounded-md px-2.5 py-1 transition ${
+                    scheduleMode === 'custom'
+                      ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-white'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  Власні рядки
+                </button>
+              </div>
+            </div>
+
+            {scheduleMode === 'auto' ? (
+              <>
+                <div className="grid grid-cols-3 gap-2">
+                  <label className="block">
+                    <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                      Тип графіка
+                    </span>
+                    <select
+                      value={scheduleType}
+                      onChange={(e) => {
+                        const next = e.target.value as LoanScheduleType;
+                        setScheduleType(next);
+                        if (next === 'FIXED_EQUAL') {
+                          setRateInitialPct('0');
+                          setMonthlyFeePct('0');
+                        }
+                      }}
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+                    >
+                      <option value="ANNUITY">Ануїтет</option>
+                      <option value="CLASSIC">Класичний</option>
+                      <option value="FIXED_EQUAL">Рівні 0%</option>
+                    </select>
+                  </label>
+
+                  <label className="block">
+                    <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                      Ставка (%/рік)
+                    </span>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      disabled={scheduleType === 'FIXED_EQUAL'}
+                      value={rateInitialPct}
+                      onChange={(e) => setRateInitialPct(e.target.value)}
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-white tabular-nums"
+                    />
+                  </label>
+
+                  <label className="block">
+                    <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                      Термін (міс.)
+                    </span>
+                    <input
+                      type="number"
+                      step="1"
+                      min="1"
+                      max="360"
+                      value={termMonths}
+                      onChange={(e) => setTermMonths(e.target.value)}
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-white tabular-nums"
+                    />
+                  </label>
+                </div>
+
+                {scheduleType !== 'FIXED_EQUAL' && (
+                  <label className="block">
+                    <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                      Щомісячна комісія (% від тіла, опційно)
+                    </span>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      value={monthlyFeePct}
+                      onChange={(e) => setMonthlyFeePct(e.target.value)}
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-white tabular-nums"
+                    />
+                  </label>
+                )}
+              </>
+            ) : (
+              <div className="space-y-2">
+                <div className="max-h-44 space-y-1.5 overflow-y-auto pr-1">
+                  {customRows.map((row, idx) => (
+                    <div
+                      key={idx}
+                      className="grid grid-cols-[1.2fr_1fr_0.8fr_auto] items-center gap-1.5"
+                    >
+                      <input
+                        type="date"
+                        value={row.dueDate}
+                        onChange={(e) =>
+                          setCustomRows((prev) =>
+                            prev.map((r, i) =>
+                              i === idx ? { ...r, dueDate: e.target.value } : r,
+                            ),
+                          )
+                        }
+                        className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+                      />
+                      <input
+                        type="number"
+                        step="any"
+                        min="0"
+                        placeholder={`Тіло (${currSym})`}
+                        value={row.principal}
+                        onChange={(e) =>
+                          setCustomRows((prev) =>
+                            prev.map((r, i) =>
+                              i === idx ? { ...r, principal: e.target.value } : r,
+                            ),
+                          )
+                        }
+                        className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-white tabular-nums"
+                      />
+                      <input
+                        type="number"
+                        step="any"
+                        min="0"
+                        placeholder={`% (${currSym})`}
+                        value={row.interest}
+                        onChange={(e) =>
+                          setCustomRows((prev) =>
+                            prev.map((r, i) =>
+                              i === idx ? { ...r, interest: e.target.value } : r,
+                            ),
+                          )
+                        }
+                        className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-white tabular-nums"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCustomRows((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        aria-label="Видалити рядок"
+                        className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-rose-500/10 hover:text-rose-600"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={handleAddCustomRow}
+                  className="inline-flex items-center gap-1 rounded-lg border border-dashed border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-600 hover:border-emerald-500 hover:text-emerald-600 dark:border-slate-700 dark:text-slate-300"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Додати платіж
+                </button>
+              </div>
+            )}
           </div>
-
-          <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
-            <input
-              type="checkbox"
-              checked={generateSchedule}
-              onChange={(e) => setGenerateSchedule(e.target.checked)}
-              className="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
-            />
-            <span>Згенерувати ануїтетний графік платежів автоматично</span>
-          </label>
 
           {error && (
             <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
@@ -659,8 +917,10 @@ function NewLoanModal({ store, onCreated, onClose }: NewLoanModalProps) {
   );
 }
 
+const FX_SCENARIO_PRESETS = [0, 5, 8, 10] as const;
+
 export function LoansPage({ store, displayCurrency }: LoansPageProps) {
-  const { loanSummaries, activeRates } = store;
+  const { loanSummaries, loanPayments, activeRates, settings } = store;
 
   // Sort active loans first, prioritizing MORTGAGE (єОселя) then AUTO (Suzuki)
   const orderedLoans = useMemo(() => {
@@ -678,12 +938,15 @@ export function LoansPage({ store, displayCurrency }: LoansPageProps) {
   const [selectedLoanId, setSelectedLoanId] = useState<string>(
     () => orderedLoans[0]?.loan.id ?? '',
   );
+  const [fxDevaluationPct, setFxDevaluationPct] = useState<number>(
+    () => settings.simulatorPrefs?.annualDevaluationPct ?? 5,
+  );
   const [filter, setFilter] = useState<PaymentFilter>('upcoming');
   const [modalPaymentRow, setModalPaymentRow] =
     useState<LoanPaymentAnalysis | null>(null);
   const [showNewLoanModal, setShowNewLoanModal] = useState(false);
 
-  const activeSummary = useMemo(() => {
+  const selectedBaseSummary = useMemo(() => {
     if (orderedLoans.length === 0) {
       return null;
     }
@@ -691,6 +954,16 @@ export function LoansPage({ store, displayCurrency }: LoansPageProps) {
       orderedLoans.find((s) => s.loan.id === selectedLoanId) ?? orderedLoans[0]!
     );
   }, [orderedLoans, selectedLoanId]);
+
+  const activeSummary = useMemo(() => {
+    if (!selectedBaseSummary) {
+      return null;
+    }
+    return calcLoanSummary(selectedBaseSummary.loan, loanPayments, {
+      currentUsdRate: activeRates.usdUah,
+      annualDepreciationPct: fxDevaluationPct,
+    });
+  }, [selectedBaseSummary, loanPayments, activeRates.usdUah, fxDevaluationPct]);
 
   const filteredRows = useMemo(() => {
     if (!activeSummary) {
@@ -705,10 +978,9 @@ export function LoansPage({ store, displayCurrency }: LoansPageProps) {
     return activeSummary.rows;
   }, [activeSummary, filter]);
 
-  const remainingPrincipalUsd =
-    activeSummary && activeRates.usdUah > 0
-      ? activeSummary.remainingPrincipalUah / activeRates.usdUah
-      : 0;
+  const remainingPrincipalUsd = activeSummary?.remainingPrincipalUsd ?? 0;
+  const isActiveUsdLoan = activeSummary?.currency === 'USD';
+  const activeNativeCurrency: LoanCurrency = isActiveUsdLoan ? 'USD' : 'UAH';
 
   return (
     <div className="space-y-5">
@@ -730,6 +1002,17 @@ export function LoansPage({ store, displayCurrency }: LoansPageProps) {
             >
               <Icon className="h-4 w-4" />
               <span>{summary.loan.name}</span>
+              {summary.currency === 'USD' && (
+                <span
+                  className={`rounded-md px-1.5 py-0.5 text-[10px] font-bold ${
+                    isSelected
+                      ? 'bg-amber-400/25 text-white'
+                      : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                  }`}
+                >
+                  USD
+                </span>
+              )}
               <span
                 className={`rounded-md px-1.5 py-0.5 text-[11px] font-bold tabular-nums ${
                   isSelected
@@ -826,34 +1109,107 @@ export function LoansPage({ store, displayCurrency }: LoansPageProps) {
               </div>
             </div>
 
-            {/* FX Devaluation Savings */}
-            <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-                  Економія від девальвації
-                </span>
-                <TrendingDown className="h-4 w-4 text-emerald-500" />
+            {/* FX Devaluation Savings (UAH) OR FX Risk Badge (USD) */}
+            {isActiveUsdLoan ? (
+              <div className="rounded-2xl border border-amber-500/35 bg-amber-500/8 p-4 shadow-xs dark:bg-amber-500/12">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold uppercase tracking-wide text-amber-800 dark:text-amber-300">
+                    Валютний ризик (USD борг)
+                  </span>
+                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-bold text-amber-800 dark:text-amber-200">
+                    <AlertTriangle className="h-3 w-3" />
+                    FX ризик
+                  </span>
+                </div>
+
+                <div className="mt-2 flex flex-wrap items-center gap-1">
+                  {FX_SCENARIO_PRESETS.map((pct) => (
+                    <button
+                      key={pct}
+                      type="button"
+                      onClick={() => setFxDevaluationPct(pct)}
+                      className={`rounded-full px-2 py-0.5 text-[11px] font-semibold transition tabular-nums ${
+                        fxDevaluationPct === pct
+                          ? 'bg-amber-600 text-white shadow-xs'
+                          : 'bg-white/70 text-slate-600 hover:bg-white dark:bg-slate-800 dark:text-slate-300'
+                      }`}
+                    >
+                      {pct}%
+                    </button>
+                  ))}
+                  <span className="ml-1 text-[10px] text-amber-700/80 dark:text-amber-300/80">
+                    девал./рік
+                  </span>
+                </div>
+
+                <div className="mt-2 text-2xl font-bold text-amber-700 dark:text-amber-300 tabular-nums">
+                  {formatMoney(activeSummary.fxRiskUah, 'UAH', 0, true)}
+                </div>
+                <div className="mt-1 text-xs text-amber-800/80 dark:text-amber-200/80">
+                  Додаткове навантаження у ₴ при девальвації {fxDevaluationPct}%/рік
+                </div>
+                <div className="mt-0.5 text-[11px] text-amber-700/75 dark:text-amber-300/75 tabular-nums">
+                  База {formatRate(activeSummary.loan.baseUsdRate)} → зараз{' '}
+                  {formatRate(activeRates.usdUah)} ₴/$
+                </div>
               </div>
-              <div
-                className={`mt-1.5 text-2xl font-bold tabular-nums ${
-                  activeSummary.realizedFxSavingsUsd >= 0
-                    ? 'text-emerald-600 dark:text-emerald-400'
-                    : 'text-rose-600 dark:text-rose-400'
-                }`}
-              >
-                {formatMoney(activeSummary.realizedFxSavingsUsd, 'USD', 2, true)}
-              </div>
-              <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                Прогноз усього:{' '}
-                <strong className="text-slate-700 dark:text-slate-200">
+            ) : (
+              <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                    Економія від девальвації
+                  </span>
+                  <TrendingDown className="h-4 w-4 text-emerald-500" />
+                </div>
+
+                <div className="mt-2 flex flex-wrap items-center gap-1">
+                  {FX_SCENARIO_PRESETS.map((pct) => (
+                    <button
+                      key={pct}
+                      type="button"
+                      onClick={() => setFxDevaluationPct(pct)}
+                      className={`rounded-full px-2 py-0.5 text-[11px] font-semibold transition tabular-nums ${
+                        fxDevaluationPct === pct
+                          ? 'bg-emerald-600 text-white shadow-xs'
+                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700'
+                      }`}
+                    >
+                      {pct}%
+                    </button>
+                  ))}
+                  <span className="ml-1 text-[10px] text-slate-400">річних</span>
+                </div>
+
+                <div
+                  className={`mt-2 text-2xl font-bold tabular-nums ${
+                    activeSummary.totalFxSavingsUsd >= 0
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-rose-600 dark:text-rose-400'
+                  }`}
+                >
                   {formatMoney(activeSummary.totalFxSavingsUsd, 'USD', 0, true)}
-                </strong>
+                </div>
+                <div className="mt-1 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                  <span>
+                    Факт по сплачених:{' '}
+                    <strong
+                      className={
+                        activeSummary.realizedFxSavingsUsd >= 0
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-rose-600 dark:text-rose-400'
+                      }
+                    >
+                      {formatMoney(activeSummary.realizedFxSavingsUsd, 'USD', 2, true)}
+                    </strong>
+                  </span>
+                </div>
+                <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                  Прогноз ({fxDevaluationPct}%/рік) · база{' '}
+                  {formatRate(activeSummary.loan.baseUsdRate)} →{' '}
+                  {formatRate(activeRates.usdUah)} ₴/$
+                </div>
               </div>
-              <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                Базовий курс: {formatRate(activeSummary.loan.baseUsdRate)} ₴ → поточний{' '}
-                {formatRate(activeRates.usdUah)} ₴
-              </div>
-            </div>
+            )}
           </div>
 
           {/* Payment Schedule Section */}
@@ -958,18 +1314,18 @@ export function LoansPage({ store, displayCurrency }: LoansPageProps) {
 
                           <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                             <span>
-                              Тіло: {formatMoney(payment.principalUah, 'UAH', 0)}
+                              Тіло: {formatMoney(payment.principalUah, activeNativeCurrency, 0)}
                             </span>
                             <span>
-                              Відсотки: {formatMoney(payment.interestUah, 'UAH', 0)}
+                              Відсотки: {formatMoney(payment.interestUah, activeNativeCurrency, 0)}
                             </span>
                             {payment.commissionUah > 0 && (
                               <span>
-                                Комісія: {formatMoney(payment.commissionUah, 'UAH', 0)}
+                                Комісія: {formatMoney(payment.commissionUah, activeNativeCurrency, 0)}
                               </span>
                             )}
                             <span>
-                              Залишок: {formatMoney(payment.remainingBalanceUah, 'UAH', 0)}
+                              Залишок: {formatMoney(payment.remainingBalanceUah, activeNativeCurrency, 0)}
                             </span>
                           </div>
                         </div>
@@ -978,23 +1334,34 @@ export function LoansPage({ store, displayCurrency }: LoansPageProps) {
                       <div className="flex items-center justify-between gap-3 sm:justify-end">
                         <div className="text-left sm:text-right tabular-nums">
                           <div className="text-sm font-bold text-slate-900 dark:text-white">
-                            {formatMoney(payment.totalPaymentUah, 'UAH', 2)}
+                            {isActiveUsdLoan
+                              ? formatMoney(payment.totalPaymentUah, 'USD', 2)
+                              : formatMoney(payment.totalPaymentUah, 'UAH', 2)}
                           </div>
                           <div className="flex items-center gap-1.5 text-xs text-slate-500 sm:justify-end dark:text-slate-400">
-                            <span>
-                              {formatMoney(row.appliedUsdEquivalent, 'USD', 2)} @{' '}
-                              {formatRate(row.appliedUsdRate)}
-                            </span>
-                            {row.fxSavingsUsd !== 0 && (
-                              <span
-                                className={`font-semibold ${
-                                  row.fxSavingsUsd >= 0
-                                    ? 'text-emerald-600 dark:text-emerald-400'
-                                    : 'text-rose-600 dark:text-rose-400'
-                                }`}
-                              >
-                                ({formatNumber(row.fxSavingsUsd, 0, true)}$)
+                            {isActiveUsdLoan ? (
+                              <span>
+                                ≈ {formatMoney(row.effectiveTotalPaymentUah, 'UAH', 0)} @{' '}
+                                {formatRate(row.appliedUsdRate)}
                               </span>
+                            ) : (
+                              <>
+                                <span>
+                                  {formatMoney(row.appliedUsdEquivalent, 'USD', 2)} @{' '}
+                                  {formatRate(row.appliedUsdRate)}
+                                </span>
+                                {row.fxSavingsUsd !== 0 && (
+                                  <span
+                                    className={`font-semibold ${
+                                      row.fxSavingsUsd >= 0
+                                        ? 'text-emerald-600 dark:text-emerald-400'
+                                        : 'text-rose-600 dark:text-rose-400'
+                                    }`}
+                                  >
+                                    ({formatNumber(row.fxSavingsUsd, 0, true)}$)
+                                  </span>
+                                )}
+                              </>
                             )}
                           </div>
                         </div>

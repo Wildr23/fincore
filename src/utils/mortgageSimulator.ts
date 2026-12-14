@@ -1,6 +1,15 @@
 import Decimal from 'decimal.js';
-import type { Loan, LoanPayment } from '../types/finance';
-import { calcScenarioUsdRate, getTodayIsoDate } from './loanCalc';
+import type {
+  Loan,
+  LoanPayment,
+  PlannedGoalPrefs,
+  PlannedGoalStrategy,
+} from '../types/finance';
+import {
+  calcScenarioUsdRate,
+  generateLoanSchedule,
+  getTodayIsoDate,
+} from './loanCalc';
 
 const ZERO = new Decimal(0);
 const ONE = new Decimal(1);
@@ -15,10 +24,12 @@ export interface MortgageSimulatorInput {
   annualDevaluationPct: number;
   redirectAutoLoan: boolean;
   currentUsdRate: number;
+  areaSqm?: number;
   asOfDate?: string;
   yieldSteps?: number[];
   contributionSteps?: number[];
   devaluationSteps?: number[];
+  plannedGoal?: PlannedGoalPrefs;
 }
 
 export interface MortgageSimulatorContext {
@@ -86,6 +97,75 @@ export interface FxSensitivityRow {
   potAtCrossingUsd: number;
 }
 
+export interface MortgageUsdBreakevenScenario {
+  totalUahToPay: number;
+  totalScenarioLoanPaymentsUsd: number;
+  purchasePricePerSqmUsd: number;
+  effectivePricePerSqmUsd: number;
+  deltaPricePerSqmUsd: number;
+  avgBreakevenUsdRate: number;
+  breakevenAnnualDevaluationPct: number;
+}
+
+export interface MortgageUsdBreakevenAnalysis {
+  areaSqm: number;
+  downPaymentUsd: number;
+  principalUsdAtPurchase: number;
+  purchasePricePerSqmUsd: number;
+  fullTerm: MortgageUsdBreakevenScenario;
+  earlyPayoff: MortgageUsdBreakevenScenario;
+}
+
+export interface GoalStrategyPoint extends MortgageSimPoint {
+  plannedLoanRemainingUah: number;
+  plannedLoanRemainingUsd: number;
+  totalDebtUah: number;
+  totalDebtUsd: number;
+  goalOutflowUah: number;
+  goalWithdrawalUah: number;
+}
+
+export interface GoalStrategyResult {
+  strategy: PlannedGoalStrategy;
+  label: string;
+  debtFreeDate: string | null;
+  monthsToDebtFree: number | null;
+  deltaMonthsVsBaseline: number | null;
+  extraBudgetShortfallUah: number;
+  loanOverpaymentUah: number;
+  netSurplusAtFreedomUah: number;
+  goalUahAtTargetDate: number;
+  monthlyGoalBurdenUah: number;
+  peakMonthlyGoalBurdenUah: number;
+  isOptimal: boolean;
+  series: GoalStrategyPoint[];
+}
+
+export interface CashFlowLoadPoint {
+  dueDate: string;
+  monthLabel: string;
+  mortgagePaymentUah: number;
+  autoLoanPaymentUah: number;
+  goalOutflowUah: number;
+  totalOutflowUah: number;
+}
+
+export interface PlannedGoalComparisonResult {
+  goalName: string;
+  targetDate: string;
+  targetMonthDueDate: string;
+  monthsUntilTarget: number;
+  goalUahAtTargetDate: number;
+  goalUsdAtTargetDate: number;
+  fxRateAtTargetDate: number;
+  baselineDebtFreeDate: string | null;
+  baselineMonthsToDebtFree: number | null;
+  optimalStrategy: PlannedGoalStrategy;
+  strategies: Record<PlannedGoalStrategy, GoalStrategyResult>;
+  orderedStrategies: GoalStrategyResult[];
+  cashFlowByStrategy: Record<PlannedGoalStrategy, CashFlowLoadPoint[]>;
+}
+
 export interface MortgageSimulationResult {
   monthlyRate: number;
   netAnnualYieldPct: number;
@@ -97,11 +177,20 @@ export interface MortgageSimulationResult {
   savedInterestUah: number;
   savedInterestUsd: number;
   next12mInterestUah: number;
+  next12mTotalPaymentsUah: number;
   annualPotIncomeUah: number;
   interestCoverage12mPct: number;
+  totalPaymentCoverage12mPct: number;
   fullCoverageCapitalUah: number;
+  selfPayingCapitalUah: number;
+  remainingForInterestCoverageUah: number;
+  remainingForInterestCoverageUsd: number;
+  remainingForSelfPayingUah: number;
+  remainingForSelfPayingUsd: number;
+  usdBreakeven: MortgageUsdBreakevenAnalysis;
   sensitivityMatrix: SensitivityMatrix;
   fxSensitivityTable: FxSensitivityRow[];
+  plannedGoalComparison: PlannedGoalComparisonResult | null;
 }
 
 interface AutoRedirectSchedule {
@@ -322,6 +411,520 @@ function buildDefaultContributionSteps(monthlyContributionUah: number): number[]
 }
 
 const DEFAULT_DEVALUATION_STEPS = [0, 5, 10, 15, 20];
+const DEFAULT_MORTGAGE_AREA_SQM = 61;
+
+function computeScenarioPaymentsUsd(
+  paidTotalUsd: Decimal,
+  unpaidSlice: LoanPayment[],
+  remainingPayoffUah: Decimal,
+  remainingPayoffDate: string | null,
+  currentUsdRate: number,
+  annualDevaluationPct: number,
+  asOfDate: string,
+): number {
+  let totalUsd = paidTotalUsd.toNumber();
+  for (const p of unpaidSlice) {
+    const fx = calcScenarioUsdRate(
+      currentUsdRate,
+      annualDevaluationPct,
+      asOfDate,
+      p.dueDate,
+    );
+    if (fx > 0) {
+      totalUsd += p.totalPaymentUah / fx;
+    }
+  }
+  if (remainingPayoffDate !== null && remainingPayoffUah.gt(ZERO)) {
+    const fxT = calcScenarioUsdRate(
+      currentUsdRate,
+      annualDevaluationPct,
+      asOfDate,
+      remainingPayoffDate,
+    );
+    if (fxT > 0) {
+      totalUsd += remainingPayoffUah.toNumber() / fxT;
+    }
+  }
+  return totalUsd;
+}
+
+function solveBreakevenDevaluationPct(
+  paidTotalUsd: Decimal,
+  unpaidSlice: LoanPayment[],
+  remainingPayoffUah: Decimal,
+  remainingPayoffDate: string | null,
+  principalUsdAtPurchase: number,
+  currentUsdRate: number,
+  asOfDate: string,
+): number {
+  if (principalUsdAtPurchase <= 0 || currentUsdRate <= 0) {
+    return 0;
+  }
+
+  const evalDiff = (depPct: number) =>
+    computeScenarioPaymentsUsd(
+      paidTotalUsd,
+      unpaidSlice,
+      remainingPayoffUah,
+      remainingPayoffDate,
+      currentUsdRate,
+      depPct,
+      asOfDate,
+    ) - principalUsdAtPurchase;
+
+  if (evalDiff(0) <= 0) {
+    return 0;
+  }
+  if (evalDiff(50) >= 0) {
+    return 50;
+  }
+
+  let lo = 0;
+  let hi = 50;
+  for (let iter = 0; iter < 40; iter += 1) {
+    const mid = (lo + hi) / 2;
+    if (evalDiff(mid) > 0) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return (lo + hi) / 2;
+}
+
+function buildUsdBreakevenScenario(params: {
+  paidTotalUah: Decimal;
+  paidTotalUsd: Decimal;
+  unpaidSlice: LoanPayment[];
+  remainingPayoffUah: Decimal;
+  remainingPayoffDate: string | null;
+  areaSqm: number;
+  downPaymentUsd: number;
+  principalUsdAtPurchase: number;
+  purchasePricePerSqmUsd: number;
+  currentUsdRate: number;
+  annualDevaluationPct: number;
+  asOfDate: string;
+}): MortgageUsdBreakevenScenario {
+  let unpaidUah = ZERO;
+  for (const p of params.unpaidSlice) {
+    unpaidUah = unpaidUah.plus(p.totalPaymentUah);
+  }
+  const totalUahToPay = params.paidTotalUah
+    .plus(unpaidUah)
+    .plus(params.remainingPayoffUah)
+    .toNumber();
+
+  const totalScenarioLoanPaymentsUsd = computeScenarioPaymentsUsd(
+    params.paidTotalUsd,
+    params.unpaidSlice,
+    params.remainingPayoffUah,
+    params.remainingPayoffDate,
+    params.currentUsdRate,
+    params.annualDevaluationPct,
+    params.asOfDate,
+  );
+
+  const effectivePricePerSqmUsd =
+    params.areaSqm > 0
+      ? (params.downPaymentUsd + totalScenarioLoanPaymentsUsd) / params.areaSqm
+      : 0;
+  const deltaPricePerSqmUsd =
+    effectivePricePerSqmUsd - params.purchasePricePerSqmUsd;
+
+  const avgBreakevenUsdRate =
+    params.principalUsdAtPurchase > 0
+      ? totalUahToPay / params.principalUsdAtPurchase
+      : 0;
+
+  const breakevenAnnualDevaluationPct = solveBreakevenDevaluationPct(
+    params.paidTotalUsd,
+    params.unpaidSlice,
+    params.remainingPayoffUah,
+    params.remainingPayoffDate,
+    params.principalUsdAtPurchase,
+    params.currentUsdRate,
+    params.asOfDate,
+  );
+
+  return {
+    totalUahToPay,
+    totalScenarioLoanPaymentsUsd,
+    purchasePricePerSqmUsd: params.purchasePricePerSqmUsd,
+    effectivePricePerSqmUsd,
+    deltaPricePerSqmUsd,
+    avgBreakevenUsdRate,
+    breakevenAnnualDevaluationPct,
+  };
+}
+
+const STRATEGY_LABELS: Record<PlannedGoalStrategy, string> = {
+  WITHDRAW_OVDP: 'Зняти з ОВДП у дату X',
+  SAVE_USD: 'Збирати окремо в $',
+  SAVE_UAH: 'Збирати в ₴ під 0%',
+  LOAN: 'Кредит у дату X',
+};
+
+const STRATEGY_ORDER: PlannedGoalStrategy[] = [
+  'WITHDRAW_OVDP',
+  'SAVE_USD',
+  'SAVE_UAH',
+  'LOAN',
+];
+
+function buildAutoPaymentByYearMonth(
+  autoLoan?: Loan | null,
+  autoLoanPayments?: LoanPayment[],
+  currentUsdRate = 41.5,
+): Map<string, number> {
+  const map = new Map<string, number>();
+  if (!autoLoan || !autoLoan.isActive || !autoLoanPayments) {
+    return map;
+  }
+  const isUsd = autoLoan.currency === 'USD';
+  for (const p of autoLoanPayments) {
+    if (p.loanId !== autoLoan.id || p.isPaid) {
+      continue;
+    }
+    const ym = p.dueDate.slice(0, 7);
+    const amtUah = isUsd ? p.totalPaymentUah * currentUsdRate : p.totalPaymentUah;
+    map.set(ym, (map.get(ym) ?? 0) + amtUah);
+  }
+  return map;
+}
+
+export function simulatePlannedGoalStrategies(params: {
+  unpaidMortgage: LoanPayment[];
+  autoRedirect: AutoRedirectSchedule;
+  autoLoan?: Loan | null;
+  autoLoanPayments?: LoanPayment[];
+  baselineCrossing: CrossingPoint | null;
+  startPotUah: number;
+  monthlyContributionUah: number;
+  annualYieldPct: number;
+  taxPct: number;
+  annualDevaluationPct: number;
+  currentUsdRate: number;
+  asOfDate: string;
+  goal: PlannedGoalPrefs;
+}): PlannedGoalComparisonResult | null {
+  const { unpaidMortgage, autoRedirect, goal } = params;
+  if (!goal.enabled || goal.amount <= 0 || unpaidMortgage.length === 0) {
+    return null;
+  }
+
+  // Locate target month index in unpaid mortgage timeline
+  let targetIdx = unpaidMortgage.findIndex(
+    (p) => p.dueDate.slice(0, 7) >= goal.targetDate,
+  );
+  if (targetIdx === -1) {
+    targetIdx = unpaidMortgage.length - 1;
+  }
+  const monthsUntilTarget = targetIdx + 1;
+
+  const yieldFrac = new Decimal(params.annualYieldPct).div(HUNDRED);
+  const taxFrac = new Decimal(params.taxPct).div(HUNDRED);
+  const netAnnualYield = yieldFrac.mul(ONE.minus(taxFrac));
+  const onePlusNet = ONE.plus(netAnnualYield);
+  const monthlyRate = onePlusNet.gt(ZERO)
+    ? onePlusNet.pow(ONE.div(TWELVE)).minus(ONE)
+    : ZERO;
+
+  // Precompute FX rates along timeline
+  const fxRates: Decimal[] = unpaidMortgage.map(
+    (p) =>
+      new Decimal(
+        calcScenarioUsdRate(
+          params.currentUsdRate,
+          params.annualDevaluationPct,
+          params.asOfDate,
+          p.dueDate,
+        ),
+      ),
+  );
+
+  const fxAtTarget = fxRates[targetIdx] ?? new Decimal(params.currentUsdRate);
+  const goalAmountDec = new Decimal(goal.amount);
+  const goalUahAtTarget =
+    goal.currency === 'USD' ? goalAmountDec.mul(fxAtTarget) : goalAmountDec;
+  const goalUsdAtTarget =
+    goal.currency === 'USD'
+      ? goalAmountDec
+      : fxAtTarget.gt(ZERO)
+        ? goalAmountDec.div(fxAtTarget)
+        : ZERO;
+
+  const baseContrib = new Decimal(params.monthlyContributionUah);
+  const startPot = new Decimal(params.startPotUah);
+  const baselineMonths = params.baselineCrossing?.monthsToCrossing ?? null;
+
+  // Pre-generate renovation loan schedule for LOAN strategy
+  const safeTerm = Math.max(1, Math.min(240, Math.round(goal.termMonths || 24)));
+  const loanPrincipalNative =
+    goal.loanCurrency === 'USD'
+      ? goalUsdAtTarget.toNumber()
+      : goalUahAtTarget.toNumber();
+  const loanSchedule = generateLoanSchedule({
+    loanId: 'planned-goal-loan',
+    principal: loanPrincipalNative,
+    annualRatePct: Math.max(0, goal.annualRatePct),
+    monthlyFeePct: Math.max(0, goal.monthlyFeePct),
+    termMonths: safeTerm,
+    firstPaymentDate: unpaidMortgage[targetIdx]!.dueDate,
+    scheduleType: goal.scheduleType,
+  });
+
+  const autoPaymentByYm = buildAutoPaymentByYearMonth(
+    params.autoLoan,
+    params.autoLoanPayments,
+    params.currentUsdRate,
+  );
+
+  const runStrategy = (strategy: PlannedGoalStrategy): GoalStrategyResult => {
+    const series: GoalStrategyPoint[] = [];
+    let prevPot = startPot;
+    let extraShortfall = ZERO;
+    let debtFreeIdx: number | null = null;
+    let cumulativeLoanPaidUah = ZERO;
+    let loanPaidUpToFreedomUah = ZERO;
+    let loanRemAtFreedomUah = ZERO;
+    let totalGoalBurdenUah = ZERO;
+    let activeBurdenMonths = 0;
+    let peakGoalBurdenUah = ZERO;
+
+    const monthlyUsdTarget = goalUsdAtTarget.div(monthsUntilTarget);
+    const monthlyUahTarget = goalUahAtTarget.div(monthsUntilTarget);
+
+    for (let k = 0; k < unpaidMortgage.length; k += 1) {
+      const payment = unpaidMortgage[k]!;
+      const dueYm = payment.dueDate.slice(0, 7);
+      const fx = fxRates[k]!;
+      const hasFx = fx.gt(ZERO);
+
+      const autoExtra =
+        autoRedirect.finalYearMonth !== null && dueYm > autoRedirect.finalYearMonth
+          ? autoRedirect.monthlyUah
+          : ZERO;
+      const budget = baseContrib.plus(autoExtra);
+
+      let goalOutflow = ZERO;
+      let goalWithdrawal = ZERO;
+      let plannedLoanRemUah = ZERO;
+
+      if (strategy === 'SAVE_USD' && k <= targetIdx) {
+        goalOutflow = monthlyUsdTarget.mul(fx);
+      } else if (strategy === 'SAVE_UAH' && k <= targetIdx) {
+        goalOutflow = monthlyUahTarget;
+      } else if (strategy === 'LOAN') {
+        if (k === targetIdx) {
+          plannedLoanRemUah = goalUahAtTarget;
+        } else if (k > targetIdx && k <= targetIdx + loanSchedule.length) {
+          const schedRow = loanSchedule[k - targetIdx - 1]!;
+          if (goal.loanCurrency === 'USD') {
+            goalOutflow = new Decimal(schedRow.totalPaymentUah).mul(fx);
+            plannedLoanRemUah = new Decimal(schedRow.remainingBalanceUah).mul(fx);
+          } else {
+            goalOutflow = new Decimal(schedRow.totalPaymentUah);
+            plannedLoanRemUah = new Decimal(schedRow.remainingBalanceUah);
+          }
+          cumulativeLoanPaidUah = cumulativeLoanPaidUah.plus(goalOutflow);
+        }
+      }
+
+      if (goalOutflow.gt(ZERO)) {
+        totalGoalBurdenUah = totalGoalBurdenUah.plus(goalOutflow);
+        activeBurdenMonths += 1;
+        if (goalOutflow.gt(peakGoalBurdenUah)) {
+          peakGoalBurdenUah = goalOutflow;
+        }
+      }
+
+      let ovdpContrib: Decimal;
+      if (goalOutflow.gt(budget)) {
+        extraShortfall = extraShortfall.plus(goalOutflow.minus(budget));
+        ovdpContrib = ZERO;
+      } else {
+        ovdpContrib = budget.minus(goalOutflow);
+      }
+
+      const income = k === 0 ? ZERO : prevPot.mul(monthlyRate);
+      let pot = prevPot.plus(income).plus(ovdpContrib);
+
+      if (strategy === 'WITHDRAW_OVDP' && k === targetIdx) {
+        goalWithdrawal = goalUahAtTarget;
+        if (pot.gte(goalUahAtTarget)) {
+          pot = pot.minus(goalUahAtTarget);
+        } else {
+          extraShortfall = extraShortfall.plus(goalUahAtTarget.minus(pot));
+          pot = ZERO;
+        }
+      }
+
+      const mortgageRemUah = new Decimal(payment.remainingBalanceUah);
+      const totalDebtUah = mortgageRemUah.plus(plannedLoanRemUah);
+      const potUsd = hasFx ? pot.div(fx) : ZERO;
+      const mortgageRemUsd = hasFx ? mortgageRemUah.div(fx) : ZERO;
+      const plannedLoanRemUsd = hasFx ? plannedLoanRemUah.div(fx) : ZERO;
+      const totalDebtUsd = hasFx ? totalDebtUah.div(fx) : ZERO;
+
+      // Fair apples-to-apples freedom: on or after targetDate, OVDP covers ALL debts
+      const isCrossed = k >= targetIdx && pot.gte(totalDebtUah);
+      if (debtFreeIdx === null && isCrossed) {
+        debtFreeIdx = k;
+        loanPaidUpToFreedomUah = cumulativeLoanPaidUah;
+        loanRemAtFreedomUah = plannedLoanRemUah;
+      }
+
+      series.push({
+        monthIndex: k,
+        paymentNumber: payment.paymentNumber,
+        dueDate: payment.dueDate,
+        remainingBalanceUah: mortgageRemUah.toNumber(),
+        remainingBalanceUsd: mortgageRemUsd.toNumber(),
+        monthlyPaymentUah: payment.totalPaymentUah,
+        monthlyInterestUah: payment.interestUah,
+        baseContributionUah: baseContrib.toNumber(),
+        autoRedirectUah: autoExtra.toNumber(),
+        totalContributionUah: ovdpContrib.toNumber(),
+        incomeUah: income.toNumber(),
+        potUah: pot.toNumber(),
+        potUsd: potUsd.toNumber(),
+        usdRate: fx.toNumber(),
+        isCrossed,
+        plannedLoanRemainingUah: plannedLoanRemUah.toNumber(),
+        plannedLoanRemainingUsd: plannedLoanRemUsd.toNumber(),
+        totalDebtUah: totalDebtUah.toNumber(),
+        totalDebtUsd: totalDebtUsd.toNumber(),
+        goalOutflowUah: goalOutflow.toNumber(),
+        goalWithdrawalUah: goalWithdrawal.toNumber(),
+      });
+
+      prevPot = pot;
+    }
+
+    const debtFreePoint = debtFreeIdx !== null ? series[debtFreeIdx]! : null;
+    const monthsToDebtFree = debtFreeIdx !== null ? debtFreeIdx + 1 : null;
+    const deltaMonthsVsBaseline =
+      monthsToDebtFree !== null && baselineMonths !== null
+        ? monthsToDebtFree - baselineMonths
+        : null;
+
+    let loanOverpaymentUah = ZERO;
+    if (strategy === 'LOAN') {
+      const totalPaidAndRem =
+        debtFreeIdx !== null
+          ? loanPaidUpToFreedomUah.plus(loanRemAtFreedomUah)
+          : cumulativeLoanPaidUah;
+      loanOverpaymentUah = Decimal.max(ZERO, totalPaidAndRem.minus(goalUahAtTarget));
+    }
+
+    const netSurplusAtFreedomUah = debtFreePoint
+      ? new Decimal(debtFreePoint.potUah)
+          .minus(debtFreePoint.totalDebtUah)
+          .minus(extraShortfall)
+          .toNumber()
+      : series.length > 0
+        ? new Decimal(series[series.length - 1]!.potUah)
+            .minus(series[series.length - 1]!.totalDebtUah)
+            .minus(extraShortfall)
+            .toNumber()
+        : 0;
+
+    return {
+      strategy,
+      label: STRATEGY_LABELS[strategy],
+      debtFreeDate: debtFreePoint?.dueDate ?? null,
+      monthsToDebtFree,
+      deltaMonthsVsBaseline,
+      extraBudgetShortfallUah: extraShortfall.toNumber(),
+      loanOverpaymentUah: loanOverpaymentUah.toNumber(),
+      netSurplusAtFreedomUah,
+      goalUahAtTargetDate: goalUahAtTarget.toNumber(),
+      monthlyGoalBurdenUah:
+        activeBurdenMonths > 0
+          ? totalGoalBurdenUah.div(activeBurdenMonths).toNumber()
+          : 0,
+      peakMonthlyGoalBurdenUah: peakGoalBurdenUah.toNumber(),
+      isOptimal: false,
+      series,
+    };
+  };
+
+  const resultsList = STRATEGY_ORDER.map(runStrategy);
+
+  // Pick optimal strategy fairly: earliest effective debt-free month (penalizing budget shortfall),
+  // breaking ties by highest net surplus at freedom
+  const contribScale = Math.max(10_000, params.monthlyContributionUah);
+  const scoreStrategy = (r: GoalStrategyResult): number => {
+    if (r.monthsToDebtFree === null) {
+      return Number.POSITIVE_INFINITY;
+    }
+    const shortfallPenaltyMonths =
+      r.extraBudgetShortfallUah > 0
+        ? r.extraBudgetShortfallUah / contribScale
+        : 0;
+    return r.monthsToDebtFree + shortfallPenaltyMonths;
+  };
+
+  let optimal = resultsList[0]!;
+  for (const candidate of resultsList.slice(1)) {
+    const sCand = scoreStrategy(candidate);
+    const sBest = scoreStrategy(optimal);
+    if (Math.abs(sCand - sBest) > 0.05) {
+      if (sCand < sBest) {
+        optimal = candidate;
+      }
+    } else if (candidate.netSurplusAtFreedomUah > optimal.netSurplusAtFreedomUah) {
+      optimal = candidate;
+    }
+  }
+  optimal.isOptimal = true;
+
+  const strategies = {} as Record<PlannedGoalStrategy, GoalStrategyResult>;
+  const cashFlowByStrategy = {} as Record<
+    PlannedGoalStrategy,
+    CashFlowLoadPoint[]
+  >;
+
+  const cashFlowHorizon = Math.min(48, unpaidMortgage.length);
+  for (const res of resultsList) {
+    strategies[res.strategy] = res;
+    const cfPoints: CashFlowLoadPoint[] = [];
+    for (let k = 0; k < cashFlowHorizon; k += 1) {
+      const pt = res.series[k]!;
+      const ym = pt.dueDate.slice(0, 7);
+      const [y, m] = ym.split('-');
+      const autoPay = autoPaymentByYm.get(ym) ?? 0;
+      cfPoints.push({
+        dueDate: pt.dueDate,
+        monthLabel: `${m}.${y?.slice(2) ?? ''}`,
+        mortgagePaymentUah: Math.round(pt.monthlyPaymentUah),
+        autoLoanPaymentUah: Math.round(autoPay),
+        goalOutflowUah: Math.round(pt.goalOutflowUah),
+        totalOutflowUah: Math.round(
+          pt.monthlyPaymentUah + autoPay + pt.goalOutflowUah,
+        ),
+      });
+    }
+    cashFlowByStrategy[res.strategy] = cfPoints;
+  }
+
+  return {
+    goalName: goal.name.trim() || 'Планована ціль',
+    targetDate: goal.targetDate,
+    targetMonthDueDate: unpaidMortgage[targetIdx]!.dueDate,
+    monthsUntilTarget,
+    goalUahAtTargetDate: goalUahAtTarget.toNumber(),
+    goalUsdAtTargetDate: goalUsdAtTarget.toNumber(),
+    fxRateAtTargetDate: fxAtTarget.toNumber(),
+    baselineDebtFreeDate: params.baselineCrossing?.date ?? null,
+    baselineMonthsToDebtFree: baselineMonths,
+    optimalStrategy: optimal.strategy,
+    strategies,
+    orderedStrategies: resultsList,
+    cashFlowByStrategy,
+  };
+}
 
 export function simulateMortgage(
   context: MortgageSimulatorContext,
@@ -329,8 +932,8 @@ export function simulateMortgage(
 ): MortgageSimulationResult {
   const asOfDate = input.asOfDate ?? getTodayIsoDate();
 
-  const unpaidMortgage = context.mortgagePayments
-    .filter((p) => p.loanId === context.mortgageLoan.id && !p.isPaid)
+  const allMortgagePayments = context.mortgagePayments
+    .filter((p) => p.loanId === context.mortgageLoan.id)
     .slice()
     .sort((a, b) =>
       a.paymentNumber !== b.paymentNumber
@@ -339,6 +942,9 @@ export function simulateMortgage(
           ? -1
           : 1,
     );
+
+  const paidMortgage = allMortgagePayments.filter((p) => p.isPaid);
+  const unpaidMortgage = allMortgagePayments.filter((p) => !p.isPaid);
 
   const autoRedirect = resolveAutoRedirect(
     input.redirectAutoLoan,
@@ -361,14 +967,17 @@ export function simulateMortgage(
     },
   );
 
-  // 12-month interest coverage & 100% coverage capital
+  // 12-month interest & total payment coverage milestones
   let next12mInterest = ZERO;
+  let next12mTotalPayments = ZERO;
   const slice12 = unpaidMortgage.slice(0, 12);
   for (const p of slice12) {
     next12mInterest = next12mInterest.plus(p.interestUah);
+    next12mTotalPayments = next12mTotalPayments.plus(p.totalPaymentUah);
   }
 
   const startPot = new Decimal(input.startPotUah);
+  const currentUsdRateDec = new Decimal(input.currentUsdRate);
   const annualPotIncome = startPot.mul(core.netAnnualYield);
 
   const interestCoverage12mPct = next12mInterest.gt(ZERO)
@@ -377,9 +986,107 @@ export function simulateMortgage(
       ? HUNDRED
       : ZERO;
 
+  const totalPaymentCoverage12mPct = next12mTotalPayments.gt(ZERO)
+    ? annualPotIncome.div(next12mTotalPayments).mul(HUNDRED)
+    : startPot.gt(ZERO)
+      ? HUNDRED
+      : ZERO;
+
   const fullCoverageCapital = core.netAnnualYield.gt(ZERO)
     ? next12mInterest.div(core.netAnnualYield)
     : ZERO;
+
+  const selfPayingCapital = core.netAnnualYield.gt(ZERO)
+    ? next12mTotalPayments.div(core.netAnnualYield)
+    : ZERO;
+
+  const remainingForInterestCoverageUah = Decimal.max(
+    ZERO,
+    fullCoverageCapital.minus(startPot),
+  );
+  const remainingForInterestCoverageUsd = currentUsdRateDec.gt(ZERO)
+    ? remainingForInterestCoverageUah.div(currentUsdRateDec)
+    : ZERO;
+
+  const remainingForSelfPayingUah = Decimal.max(
+    ZERO,
+    selfPayingCapital.minus(startPot),
+  );
+  const remainingForSelfPayingUsd = currentUsdRateDec.gt(ZERO)
+    ? remainingForSelfPayingUah.div(currentUsdRateDec)
+    : ZERO;
+
+  // Mortgage USD breakeven & effective $/m² analysis
+  const rawArea = input.areaSqm ?? context.mortgageLoan.areaSqm ?? DEFAULT_MORTGAGE_AREA_SQM;
+  const areaSqm = rawArea > 0 ? rawArea : DEFAULT_MORTGAGE_AREA_SQM;
+  const baseUsdRate = context.mortgageLoan.baseUsdRate;
+  const downPaymentUsd =
+    context.mortgageLoan.downPaymentUsd !== undefined &&
+    context.mortgageLoan.downPaymentUsd >= 0
+      ? context.mortgageLoan.downPaymentUsd
+      : baseUsdRate > 0
+        ? context.mortgageLoan.downPaymentUah / baseUsdRate
+        : 0;
+  const principalUsdAtPurchase =
+    baseUsdRate > 0 ? context.mortgageLoan.principalUah / baseUsdRate : 0;
+  const purchasePricePerSqmUsd =
+    areaSqm > 0 ? (downPaymentUsd + principalUsdAtPurchase) / areaSqm : 0;
+
+  let paidTotalUah = ZERO;
+  let paidTotalUsd = ZERO;
+  for (const p of paidMortgage) {
+    const amt = new Decimal(p.totalPaymentUah);
+    paidTotalUah = paidTotalUah.plus(amt);
+    const rate =
+      p.actualUsdRate !== undefined && p.actualUsdRate > 0
+        ? p.actualUsdRate
+        : input.currentUsdRate;
+    if (rate > 0) {
+      paidTotalUsd = paidTotalUsd.plus(amt.div(rate));
+    }
+  }
+
+  const fullTermBreakeven = buildUsdBreakevenScenario({
+    paidTotalUah,
+    paidTotalUsd,
+    unpaidSlice: unpaidMortgage,
+    remainingPayoffUah: ZERO,
+    remainingPayoffDate: null,
+    areaSqm,
+    downPaymentUsd,
+    principalUsdAtPurchase,
+    purchasePricePerSqmUsd,
+    currentUsdRate: input.currentUsdRate,
+    annualDevaluationPct: input.annualDevaluationPct,
+    asOfDate,
+  });
+
+  const earlyPayoffBreakeven =
+    core.crossingPoint !== null
+      ? buildUsdBreakevenScenario({
+          paidTotalUah,
+          paidTotalUsd,
+          unpaidSlice: unpaidMortgage.slice(0, core.crossingPoint.monthIndex + 1),
+          remainingPayoffUah: new Decimal(core.crossingPoint.remainingBalanceUah),
+          remainingPayoffDate: core.crossingPoint.date,
+          areaSqm,
+          downPaymentUsd,
+          principalUsdAtPurchase,
+          purchasePricePerSqmUsd,
+          currentUsdRate: input.currentUsdRate,
+          annualDevaluationPct: input.annualDevaluationPct,
+          asOfDate,
+        })
+      : fullTermBreakeven;
+
+  const usdBreakeven: MortgageUsdBreakevenAnalysis = {
+    areaSqm,
+    downPaymentUsd,
+    principalUsdAtPurchase,
+    purchasePricePerSqmUsd,
+    fullTerm: fullTermBreakeven,
+    earlyPayoff: earlyPayoffBreakeven,
+  };
 
   // Sensitivity matrix: 5 yields x 5 contributions
   const yields = input.yieldSteps ?? buildDefaultYieldSteps(input.annualYieldPct);
@@ -452,6 +1159,24 @@ export function simulateMortgage(
     };
   });
 
+  const plannedGoalComparison = input.plannedGoal
+    ? simulatePlannedGoalStrategies({
+        unpaidMortgage,
+        autoRedirect,
+        autoLoan: context.autoLoan,
+        autoLoanPayments: context.autoLoanPayments,
+        baselineCrossing: core.crossingPoint,
+        startPotUah: input.startPotUah,
+        monthlyContributionUah: input.monthlyContributionUah,
+        annualYieldPct: input.annualYieldPct,
+        taxPct: input.taxPct,
+        annualDevaluationPct: input.annualDevaluationPct,
+        currentUsdRate: input.currentUsdRate,
+        asOfDate,
+        goal: input.plannedGoal,
+      })
+    : null;
+
   return {
     monthlyRate: core.monthlyRate.toNumber(),
     netAnnualYieldPct: core.netAnnualYield.mul(HUNDRED).toNumber(),
@@ -463,14 +1188,23 @@ export function simulateMortgage(
     savedInterestUah: core.savedInterestUah.toNumber(),
     savedInterestUsd: core.savedInterestUsd.toNumber(),
     next12mInterestUah: next12mInterest.toNumber(),
+    next12mTotalPaymentsUah: next12mTotalPayments.toNumber(),
     annualPotIncomeUah: annualPotIncome.toNumber(),
     interestCoverage12mPct: interestCoverage12mPct.toNumber(),
+    totalPaymentCoverage12mPct: totalPaymentCoverage12mPct.toNumber(),
     fullCoverageCapitalUah: fullCoverageCapital.toNumber(),
+    selfPayingCapitalUah: selfPayingCapital.toNumber(),
+    remainingForInterestCoverageUah: remainingForInterestCoverageUah.toNumber(),
+    remainingForInterestCoverageUsd: remainingForInterestCoverageUsd.toNumber(),
+    remainingForSelfPayingUah: remainingForSelfPayingUah.toNumber(),
+    remainingForSelfPayingUsd: remainingForSelfPayingUsd.toNumber(),
+    usdBreakeven,
     sensitivityMatrix: {
       yields,
       contributions,
       rows: matrixRows,
     },
     fxSensitivityTable,
+    plannedGoalComparison,
   };
 }

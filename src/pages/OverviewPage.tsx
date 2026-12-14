@@ -1,6 +1,7 @@
 import {
   ArrowDownLeft,
   ArrowUpRight,
+  Building2,
   CalendarClock,
   Camera,
   CreditCard,
@@ -54,6 +55,7 @@ export function OverviewPage({ store, displayCurrency }: OverviewPageProps) {
     cashSummary,
     stockSummary,
     ovdpSummary,
+    physicalAssetsSummary,
     loanSummaries,
     netWorthSnapshots,
     recordTodayNetWorthSnapshot,
@@ -117,6 +119,15 @@ export function OverviewPage({ store, displayCurrency }: OverviewPageProps) {
       ? netWorthSummary.netWorthUsd
       : netWorthSummary.netWorthUah;
 
+  const liquidPrimary = pickVal(
+    netWorthSummary.liquidAssetsUah,
+    netWorthSummary.liquidAssetsUsd,
+  );
+  const liquidSecondary =
+    displayCurrency === 'UAH'
+      ? netWorthSummary.liquidAssetsUsd
+      : netWorthSummary.liquidAssetsUah;
+
   const totalCombined =
     netWorthSummary.totalAssetsUah + netWorthSummary.totalDebtUah;
   const assetsSharePct =
@@ -129,7 +140,7 @@ export function OverviewPage({ store, displayCurrency }: OverviewPageProps) {
   const loanProgress = useMemo(() => {
     const activeLoans = loanSummaries.filter((s) => s.loan.isActive);
     const totalPrincipal = activeLoans.reduce(
-      (sum, s) => sum + s.loan.principalUah,
+      (sum, s) => sum + s.principalUahConverted,
       0,
     );
     const paidPrincipal = activeLoans.reduce(
@@ -200,7 +211,7 @@ export function OverviewPage({ store, displayCurrency }: OverviewPageProps) {
           title: summary.loan.name,
           subtitle: `Платіж №${row.payment.paymentNumber}`,
           direction: 'outflow',
-          amountUah: row.payment.totalPaymentUah,
+          amountUah: row.effectiveTotalPaymentUah,
           amountUsd: row.appliedUsdEquivalent,
         });
       }
@@ -254,34 +265,49 @@ export function OverviewPage({ store, displayCurrency }: OverviewPageProps) {
   }, [netWorthSnapshots, displayCurrency]);
 
   const netFlowValue = pickVal(upcoming.netUah, upcoming.netUsd);
+  const hasActiveStocks = stockSummary.activeHoldings.length > 0;
 
   return (
     <div className="space-y-5">
-      {/* Hero Net Worth Card */}
+      {/* Hero Net Worth Card (Total Net Worth + Liquid Cushion) */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
-          <div>
-            <div className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Чистий капітал (Net Worth)
+        <div className="flex flex-col gap-5 lg:flex-row lg:items-end lg:justify-between">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 sm:gap-6">
+            <div>
+              <div className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Загальний чистий капітал
+              </div>
+              <div
+                className={`mt-1.5 text-3xl font-bold tracking-tight sm:text-4xl tabular-nums ${
+                  heroPrimary >= 0
+                    ? 'text-slate-900 dark:text-white'
+                    : 'text-rose-600 dark:text-rose-400'
+                }`}
+              >
+                {formatMoney(heroPrimary, displayCurrency)}
+              </div>
+              <div className="mt-1 text-sm font-medium text-slate-500 dark:text-slate-400 tabular-nums">
+                ≈ {formatMoney(heroSecondary, secondaryCurrency)} · (ліквідні + майно − борги)
+              </div>
             </div>
-            <div
-              className={`mt-1.5 text-3xl font-bold tracking-tight sm:text-4xl tabular-nums ${
-                heroPrimary >= 0
-                  ? 'text-slate-900 dark:text-white'
-                  : 'text-rose-600 dark:text-rose-400'
-              }`}
-            >
-              {formatMoney(heroPrimary, displayCurrency)}
-            </div>
-            <div className="mt-1 text-sm font-medium text-slate-500 dark:text-slate-400 tabular-nums">
-              ≈ {formatMoney(heroSecondary, secondaryCurrency)}
+
+            <div className="border-t border-slate-100 pt-3 sm:border-t-0 sm:border-l sm:pt-0 sm:pl-6 dark:border-slate-800">
+              <div className="text-xs font-semibold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
+                Ліквідний капітал (подушка)
+              </div>
+              <div className="mt-1.5 text-2xl font-bold tracking-tight text-emerald-700 sm:text-3xl dark:text-emerald-300 tabular-nums">
+                {formatMoney(liquidPrimary, displayCurrency)}
+              </div>
+              <div className="mt-1 text-xs font-medium text-slate-500 dark:text-slate-400 tabular-nums">
+                ≈ {formatMoney(liquidSecondary, secondaryCurrency)} · готівка + ОВДП + акції
+              </div>
             </div>
           </div>
 
           <div className="grid grid-cols-2 gap-3 sm:min-w-[280px]">
             <div className="rounded-xl bg-emerald-500/10 px-3.5 py-2.5 dark:bg-emerald-500/15">
               <div className="text-xs font-medium text-emerald-700 dark:text-emerald-300">
-                Активи
+                Усі активи
               </div>
               <div className="mt-0.5 text-base font-bold text-emerald-700 dark:text-emerald-300 tabular-nums">
                 {formatMoney(
@@ -329,8 +355,12 @@ export function OverviewPage({ store, displayCurrency }: OverviewPageProps) {
         </div>
       </section>
 
-      {/* 4 Mini-Cards: Готівка, ОВДП, Акції, Кредити */}
-      <section className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
+      {/* Mini-Cards: Готівка, ОВДП, Майно, (Акції якщо активні), Кредити */}
+      <section
+        className={`grid grid-cols-1 gap-3.5 sm:grid-cols-2 ${
+          hasActiveStocks ? 'lg:grid-cols-5' : 'lg:grid-cols-4'
+        }`}
+      >
         {/* Готівка */}
         <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
           <div className="flex items-center justify-between">
@@ -373,53 +403,99 @@ export function OverviewPage({ store, displayCurrency }: OverviewPageProps) {
             )}
           </div>
           <div className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-            {ovdpSummary.goalProgress.goalUah > 0 ? (
-              <span>
+            <div>
+              Майбутні виплати:{' '}
+              <strong className="text-slate-700 dark:text-slate-200">
+                {formatMoney(
+                  pickVal(ovdpSummary.futurePayoutsUah, ovdpSummary.futurePayoutsUsd),
+                  displayCurrency,
+                  0,
+                )}
+              </strong>
+            </div>
+            {ovdpSummary.goalProgress.goalUah > 0 && (
+              <div className="mt-0.5">
                 Ціль:{' '}
                 <strong className="text-emerald-600 dark:text-emerald-400">
                   {formatPercent(ovdpSummary.goalProgress.progressPct, 1)}
                 </strong>
-              </span>
-            ) : (
-              <span>
-                Дохідність:{' '}
-                <strong className="text-emerald-600 dark:text-emerald-400">
-                  {formatPercent(ovdpSummary.simpleAnnualYieldUah, 2)}
-                </strong>
-              </span>
+              </div>
             )}
           </div>
         </div>
 
-        {/* Акції / ETF */}
+        {/* Майно */}
         <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-              Акції / ETF
+              Майно ({physicalAssetsSummary.items.length})
             </span>
-            <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/12 text-emerald-600 dark:text-emerald-400">
-              <TrendingUp className="h-4 w-4" />
+            <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-500/12 text-indigo-600 dark:text-indigo-400">
+              <Building2 className="h-4 w-4" />
             </span>
           </div>
           <div className="mt-2 text-xl font-bold text-slate-900 dark:text-white tabular-nums">
             {formatMoney(
-              pickVal(netWorthSummary.stocksUah, netWorthSummary.stocksUsd),
+              pickVal(
+                netWorthSummary.physicalAssetsUah,
+                netWorthSummary.physicalAssetsUsd,
+              ),
               displayCurrency,
+              0,
             )}
           </div>
-          <div className="mt-1.5 text-xs tabular-nums">
-            <span
+          <div className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+            Власний капітал:{' '}
+            <strong
               className={
-                stockSummary.totalUnrealizedPnlUsd >= 0
-                  ? 'font-medium text-emerald-600 dark:text-emerald-400'
-                  : 'font-medium text-rose-600 dark:text-rose-400'
+                netWorthSummary.physicalEquityUah >= 0
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-rose-600 dark:text-rose-400'
               }
             >
-              {formatMoney(stockSummary.totalUnrealizedPnlUsd, 'USD', 2, true)} (
-              {formatPercent(stockSummary.totalPnlPct, 1, true)})
-            </span>
+              {formatMoney(
+                pickVal(
+                  netWorthSummary.physicalEquityUah,
+                  netWorthSummary.physicalEquityUsd,
+                ),
+                displayCurrency,
+                0,
+              )}
+            </strong>
           </div>
         </div>
+
+        {/* Акції / ETF (hidden when 0 active holdings) */}
+        {hasActiveStocks && (
+          <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                Акції / ETF
+              </span>
+              <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/12 text-emerald-600 dark:text-emerald-400">
+                <TrendingUp className="h-4 w-4" />
+              </span>
+            </div>
+            <div className="mt-2 text-xl font-bold text-slate-900 dark:text-white tabular-nums">
+              {formatMoney(
+                pickVal(netWorthSummary.stocksUah, netWorthSummary.stocksUsd),
+                displayCurrency,
+              )}
+            </div>
+            <div className="mt-1.5 text-xs tabular-nums">
+              <span
+                className={
+                  stockSummary.totalUnrealizedPnlUsd >= 0
+                    ? 'font-medium text-emerald-600 dark:text-emerald-400'
+                    : 'font-medium text-rose-600 dark:text-rose-400'
+                }
+              >
+                {formatMoney(stockSummary.totalUnrealizedPnlUsd, 'USD', 2, true)} (
+                {formatPercent(stockSummary.totalPnlPct, 1, true)})
+              </span>
+            </div>
+          </div>
+        )}
 
         {/* Прогрес по кредитах */}
         <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">

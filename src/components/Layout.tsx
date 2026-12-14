@@ -6,12 +6,14 @@ import {
   CloudAlert,
   CloudOff,
   CreditCard,
+  HelpCircle,
   Landmark,
   LayoutDashboard,
   Moon,
   RefreshCw,
   Settings,
   Sun,
+  Wallet,
 } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import type {
@@ -26,7 +28,13 @@ import {
   type DisplayCurrency,
 } from '../utils/format';
 
-export type NavTabId = 'overview' | 'ovdp' | 'loans' | 'simulator' | 'portfolio';
+export type NavTabId =
+  | 'overview'
+  | 'budget'
+  | 'ovdp'
+  | 'loans'
+  | 'simulator'
+  | 'portfolio';
 
 export interface NavItem {
   id: NavTabId;
@@ -37,6 +45,7 @@ export interface NavItem {
 
 const NAV_ITEMS: NavItem[] = [
   { id: 'overview', label: 'Огляд', shortLabel: 'Огляд', icon: LayoutDashboard },
+  { id: 'budget', label: 'Бюджет', shortLabel: 'Бюджет', icon: Wallet },
   { id: 'ovdp', label: 'ОВДП', shortLabel: 'ОВДП', icon: Landmark },
   { id: 'loans', label: 'Кредити', shortLabel: 'Кредити', icon: CreditCard },
   { id: 'simulator', label: 'Симулятор', shortLabel: 'Симул.', icon: Calculator },
@@ -56,6 +65,7 @@ export interface LayoutProps {
   syncSnapshot: SyncSnapshot;
   onSyncAction: () => void;
   onResolveConflict: (resolution: ConflictResolution) => Promise<SyncSnapshot>;
+  onOpenHelp: () => void;
   onOpenSettings: () => void;
   children: ReactNode;
 }
@@ -259,6 +269,7 @@ export function Layout({
   syncSnapshot,
   onSyncAction,
   onResolveConflict,
+  onOpenHelp,
   onOpenSettings,
   children,
 }: LayoutProps) {
@@ -425,6 +436,17 @@ export function Layout({
                 )}
               </button>
 
+              {/* Help / FAQ Icon */}
+              <button
+                type="button"
+                onClick={onOpenHelp}
+                aria-label="Довідка та чеклист"
+                title="Довідка та щомісячний чеклист"
+                className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700 dark:hover:text-white"
+              >
+                <HelpCircle className="h-4 w-4" />
+              </button>
+
               {/* Settings Icon */}
               <button
                 type="button"
@@ -445,12 +467,12 @@ export function Layout({
         </main>
       </div>
 
-      {/* Mobile Bottom Navigation Bar (< 768px, 5 tabs, >=44px touch targets) */}
+      {/* Mobile Bottom Navigation Bar (< 768px, 6 tabs, >=44px touch targets) */}
       <nav
         aria-label="Мобільна навігація"
         className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 backdrop-blur-md md:hidden dark:border-slate-800 dark:bg-slate-900/95"
       >
-        <div className="grid grid-cols-5">
+        <div className="grid grid-cols-6">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const isActive = activeTab === item.id;

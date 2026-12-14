@@ -8,6 +8,7 @@ import type {
   OvdpPayoutOverride,
   OvdpPayoutType,
   OvdpPurchase,
+  PhysicalAsset,
   StockTransaction,
 } from '../types/finance';
 
@@ -291,6 +292,7 @@ export interface OvdpCalcOptions {
   currentUsdRate: number;
   ovdpSpread?: number;
   ovdpGoalUah?: number;
+  asOfDate?: string;
 }
 
 export interface OvdpPayoutRow {
@@ -317,6 +319,8 @@ export interface OvdpIssueSummary {
   totalCostUah: number;
   receivedPayoutsUah: number;
   futurePayoutsUah: number;
+  accruedInterestUah: number;
+  currentMarketValueUah: number;
 }
 
 export interface OvdpGoalProgress {
@@ -338,6 +342,9 @@ export interface OvdpPortfolioSummary {
   totalCostUsd: number;
   receivedPayoutsUah: number;
   receivedPayoutsUsd: number;
+  accruedInterestUah: number;
+  currentMarketValueUah: number;
+  currentMarketValueUsd: number;
   futurePayoutsUah: number;
   futurePayoutsUsd: number;
   totalPayoutsUah: number;
@@ -355,9 +362,9 @@ export function calcOvdpPortfolio(
   overrides: OvdpPayoutOverride[],
   options: OvdpCalcOptions,
 ): OvdpPortfolioSummary {
-  const effectiveUsdRate = new Decimal(options.currentUsdRate).plus(
-    options.ovdpSpread ?? 0,
-  );
+  const asOfDate = options.asOfDate ?? new Date().toISOString().slice(0, 10);
+  const currentUsdRateDec = new Decimal(options.currentUsdRate);
+  const effectiveUsdRate = currentUsdRateDec.plus(options.ovdpSpread ?? 0);
   const overrideMap = new Map<OvdpPayoutKey, OvdpPayoutOverride>();
   for (const ov of overrides) {
     overrideMap.set(ov.key, ov);
@@ -527,20 +534,108 @@ export function calcOvdpPortfolio(
     : ZERO;
   const cappedProgressPct = Decimal.min(HUNDRED, Decimal.max(ZERO, rawProgressPct));
 
-  const perIsin: OvdpIssueSummary[] = issues.map((issue) => {
+  const perIsin: OvdpIssueSummary[] = [];
+  let totalAccruedInterestUah = ZERO;
+  let totalCurrentMarketValueUah = ZERO;
+
+  for (const issue of issues) {
     const own = ownByIsin.get(issue.isin) ?? ZERO;
     const reinv = reinvByIsin.get(issue.isin) ?? ZERO;
-    return {
+    const totalQty = qtyByIsin.get(issue.isin) ?? ZERO;
+
+    const redemptionRow = issue.schedule.find((s) => s.type === 'REDEMPTION');
+    const isRedemptionPaid = redemptionRow
+      ? overrideMap.get(`${issue.isin}_${redemptionRow.date}`)?.receivedConfirmed ===
+        true
+      : false;
+    const isActiveIssue =
+      totalQty.gt(ZERO) && !isRedemptionPaid && issue.maturityDate >= asOfDate;
+
+    let issueAccruedUah = ZERO;
+    let issueMarketValueUah = ZERO;
+
+    if (isActiveIssue) {
+      const nominal = new Decimal(issue.nominalUah > 0 ? issue.nominalUah : 1000);
+      const coupon = new Decimal(issue.couponUah);
+
+      if (coupon.gt(ZERO)) {
+        const couponDates = Array.from(
+          new Set(
+            issue.schedule
+              .filter((s) => s.type === 'COUPON')
+              .map((s) => s.date),
+          ),
+        ).sort();
+
+        let elapsedFraction = ZERO;
+        if (couponDates.length > 0) {
+          let prevCouponDate: string | null = null;
+          let nextCouponDate: string | null = null;
+
+          for (const d of couponDates) {
+            if (d <= asOfDate) {
+              prevCouponDate = d;
+            } else if (nextCouponDate === null) {
+              nextCouponDate = d;
+            }
+          }
+
+          if (prevCouponDate !== null && nextCouponDate !== null) {
+            const periodDays = daysBetweenIsoDates(prevCouponDate, nextCouponDate);
+            if (periodDays > 0) {
+              const elapsedDays = daysBetweenIsoDates(prevCouponDate, asOfDate);
+              const ratio = Math.min(1, Math.max(0, elapsedDays / periodDays));
+              elapsedFraction = new Decimal(ratio);
+            }
+          } else if (prevCouponDate === null && nextCouponDate !== null) {
+            const inferredPeriodDays =
+              couponDates.length >= 2
+                ? daysBetweenIsoDates(couponDates[0]!, couponDates[1]!)
+                : 182;
+            const periodDays = inferredPeriodDays > 0 ? inferredPeriodDays : 182;
+            const remainingDays = daysBetweenIsoDates(asOfDate, nextCouponDate);
+            const elapsedDays = periodDays - remainingDays;
+            const ratio = Math.min(1, Math.max(0, elapsedDays / periodDays));
+            elapsedFraction = new Decimal(ratio);
+          } else if (prevCouponDate !== null && nextCouponDate === null) {
+            if (issue.maturityDate > prevCouponDate) {
+              const periodDays = daysBetweenIsoDates(
+                prevCouponDate,
+                issue.maturityDate,
+              );
+              const elapsedDays = daysBetweenIsoDates(prevCouponDate, asOfDate);
+              const ratio = Math.min(1, Math.max(0, elapsedDays / periodDays));
+              elapsedFraction = new Decimal(ratio);
+            }
+          }
+        }
+
+        issueAccruedUah = totalQty.mul(coupon).mul(elapsedFraction);
+      }
+
+      issueMarketValueUah = totalQty.mul(nominal).plus(issueAccruedUah);
+      totalAccruedInterestUah = totalAccruedInterestUah.plus(issueAccruedUah);
+      totalCurrentMarketValueUah =
+        totalCurrentMarketValueUah.plus(issueMarketValueUah);
+    }
+
+    perIsin.push({
       isin: issue.isin,
       maturityDate: issue.maturityDate,
-      totalQuantity: (qtyByIsin.get(issue.isin) ?? ZERO).toNumber(),
+      totalQuantity: totalQty.toNumber(),
       ownInvestedUah: own.toNumber(),
       reinvestedUah: reinv.toNumber(),
       totalCostUah: own.plus(reinv).toNumber(),
       receivedPayoutsUah: (receivedByIsin.get(issue.isin) ?? ZERO).toNumber(),
       futurePayoutsUah: (futureByIsin.get(issue.isin) ?? ZERO).toNumber(),
-    };
-  });
+      accruedInterestUah: issueAccruedUah.toNumber(),
+      currentMarketValueUah: issueMarketValueUah.toNumber(),
+    });
+  }
+
+  const totalCurrentMarketValueUsd = currentUsdRateDec.gt(ZERO)
+    ? totalCurrentMarketValueUah.div(currentUsdRateDec)
+    : ZERO;
 
   return {
     payouts,
@@ -553,6 +648,9 @@ export function calcOvdpPortfolio(
     totalCostUsd: totalCostUsd.toNumber(),
     receivedPayoutsUah: receivedPayoutsUah.toNumber(),
     receivedPayoutsUsd: receivedPayoutsUsd.toNumber(),
+    accruedInterestUah: totalAccruedInterestUah.toNumber(),
+    currentMarketValueUah: totalCurrentMarketValueUah.toNumber(),
+    currentMarketValueUsd: totalCurrentMarketValueUsd.toNumber(),
     futurePayoutsUah: futurePayoutsUah.toNumber(),
     futurePayoutsUsd: futurePayoutsUsd.toNumber(),
     totalPayoutsUah: totalPayoutsUah.toNumber(),
@@ -568,5 +666,117 @@ export function calcOvdpPortfolio(
       progressPct: rawProgressPct.toNumber(),
       cappedProgressPct: cappedProgressPct.toNumber(),
     },
+  };
+}
+
+export interface PhysicalAssetDebtLookup {
+  loanId: string;
+  loanName: string;
+  remainingPrincipalUah: number;
+  remainingPrincipalUsd: number;
+}
+
+export interface PhysicalAssetValuation {
+  asset: PhysicalAsset;
+  valueUah: number;
+  valueUsd: number;
+  linkedLoanName: string | null;
+  linkedDebtUah: number;
+  linkedDebtUsd: number;
+  equityUah: number;
+  equityUsd: number;
+  equityPct: number;
+}
+
+export interface PhysicalAssetsSummary {
+  items: PhysicalAssetValuation[];
+  totalValueUah: number;
+  totalValueUsd: number;
+  totalLinkedDebtUah: number;
+  totalLinkedDebtUsd: number;
+  totalEquityUah: number;
+  totalEquityUsd: number;
+}
+
+export function calcPhysicalAssetsSummary(
+  assets: PhysicalAsset[],
+  rates: FxRates,
+  linkedDebts: PhysicalAssetDebtLookup[],
+): PhysicalAssetsSummary {
+  const usdRate = new Decimal(rates.usdUah);
+  const eurRate = new Decimal(rates.eurUah);
+  const hasUsd = usdRate.gt(ZERO);
+
+  const debtByLoanId = new Map<string, PhysicalAssetDebtLookup>();
+  for (const d of linkedDebts) {
+    debtByLoanId.set(d.loanId, d);
+  }
+
+  let totalValueUah = ZERO;
+  let totalValueUsd = ZERO;
+  let totalLinkedDebtUah = ZERO;
+  let totalLinkedDebtUsd = ZERO;
+  let totalEquityUah = ZERO;
+  let totalEquityUsd = ZERO;
+
+  const items: PhysicalAssetValuation[] = assets.map((asset) => {
+    const rawVal = new Decimal(Math.max(0, asset.estimatedValue));
+    let valUah: Decimal;
+    let valUsd: Decimal;
+
+    if (asset.valuationCurrency === 'USD') {
+      valUsd = rawVal;
+      valUah = hasUsd ? rawVal.mul(usdRate) : ZERO;
+    } else if (asset.valuationCurrency === 'EUR') {
+      valUah = rawVal.mul(eurRate);
+      valUsd = hasUsd ? valUah.div(usdRate) : ZERO;
+    } else {
+      valUah = rawVal;
+      valUsd = hasUsd ? rawVal.div(usdRate) : ZERO;
+    }
+
+    const linked = asset.linkedLoanId
+      ? debtByLoanId.get(asset.linkedLoanId)
+      : undefined;
+    const debtUah = new Decimal(linked?.remainingPrincipalUah ?? 0);
+    const debtUsd = new Decimal(
+      linked?.remainingPrincipalUsd ??
+        (hasUsd ? debtUah.div(usdRate).toNumber() : 0),
+    );
+
+    const eqUah = valUah.minus(debtUah);
+    const eqUsd = valUsd.minus(debtUsd);
+    const equityPct = valUah.gt(ZERO)
+      ? Decimal.max(ZERO, Decimal.min(HUNDRED, eqUah.div(valUah).mul(HUNDRED)))
+      : ZERO;
+
+    totalValueUah = totalValueUah.plus(valUah);
+    totalValueUsd = totalValueUsd.plus(valUsd);
+    totalLinkedDebtUah = totalLinkedDebtUah.plus(debtUah);
+    totalLinkedDebtUsd = totalLinkedDebtUsd.plus(debtUsd);
+    totalEquityUah = totalEquityUah.plus(eqUah);
+    totalEquityUsd = totalEquityUsd.plus(eqUsd);
+
+    return {
+      asset,
+      valueUah: valUah.toNumber(),
+      valueUsd: valUsd.toNumber(),
+      linkedLoanName: linked?.loanName ?? null,
+      linkedDebtUah: debtUah.toNumber(),
+      linkedDebtUsd: debtUsd.toNumber(),
+      equityUah: eqUah.toNumber(),
+      equityUsd: eqUsd.toNumber(),
+      equityPct: equityPct.toNumber(),
+    };
+  });
+
+  return {
+    items,
+    totalValueUah: totalValueUah.toNumber(),
+    totalValueUsd: totalValueUsd.toNumber(),
+    totalLinkedDebtUah: totalLinkedDebtUah.toNumber(),
+    totalLinkedDebtUsd: totalLinkedDebtUsd.toNumber(),
+    totalEquityUah: totalEquityUah.toNumber(),
+    totalEquityUsd: totalEquityUsd.toNumber(),
   };
 }

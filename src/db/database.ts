@@ -1,7 +1,9 @@
 import Dexie, { type EntityTable } from 'dexie';
 import {
   DEFAULT_APP_SETTINGS,
+  DEFAULT_PLANNED_GOAL_PREFS,
   type AppSettings,
+  type BankTransaction,
   type FinCoreData,
   type FxTransaction,
   type Loan,
@@ -11,6 +13,7 @@ import {
   type OvdpIssue,
   type OvdpPayoutOverride,
   type OvdpPurchase,
+  type PhysicalAsset,
   type StockTransaction,
 } from '../types/finance';
 
@@ -30,6 +33,8 @@ export class FinCoreDB extends Dexie {
   ovdpPayoutOverrides!: EntityTable<OvdpPayoutOverride, 'key'>;
   loans!: EntityTable<Loan, 'id'>;
   loanPayments!: EntityTable<LoanPayment, 'id'>;
+  physicalAssets!: EntityTable<PhysicalAsset, 'id'>;
+  bankTransactions!: EntityTable<BankTransaction, 'id'>;
   netWorthSnapshots!: EntityTable<NetWorthSnapshot, 'id'>;
   meta!: EntityTable<MetaRecord, 'key'>;
 
@@ -43,6 +48,31 @@ export class FinCoreDB extends Dexie {
       ovdpPayoutOverrides: 'key',
       loans: 'id, type, isActive',
       loanPayments: 'id, loanId, [loanId+paymentNumber], dueDate, isPaid',
+      netWorthSnapshots: 'id, date',
+      meta: 'key',
+    });
+    this.version(2).stores({
+      fxTransactions: 'id, date, currency',
+      stockTransactions: 'id, date, ticker',
+      ovdpIssues: 'isin, maturityDate',
+      ovdpPurchases: 'id, purchaseDate, isin, isReinvestment',
+      ovdpPayoutOverrides: 'key',
+      loans: 'id, type, isActive',
+      loanPayments: 'id, loanId, [loanId+paymentNumber], dueDate, isPaid',
+      physicalAssets: 'id, category, linkedLoanId',
+      netWorthSnapshots: 'id, date',
+      meta: 'key',
+    });
+    this.version(3).stores({
+      fxTransactions: 'id, date, currency',
+      stockTransactions: 'id, date, ticker',
+      ovdpIssues: 'isin, maturityDate',
+      ovdpPurchases: 'id, purchaseDate, isin, isReinvestment',
+      ovdpPayoutOverrides: 'key',
+      loans: 'id, type, isActive',
+      loanPayments: 'id, loanId, [loanId+paymentNumber], dueDate, isPaid',
+      physicalAssets: 'id, category, linkedLoanId',
+      bankTransactions: 'id, date, month, category, source',
       netWorthSnapshots: 'id, date',
       meta: 'key',
     });
@@ -71,6 +101,25 @@ export async function setMetaValue<T>(
   });
 }
 
+export function mergeAppSettings(saved?: Partial<AppSettings>): AppSettings {
+  return {
+    ...DEFAULT_APP_SETTINGS,
+    ...(saved ?? {}),
+    simulatorPrefs: {
+      annualDevaluationPct:
+        saved?.simulatorPrefs?.annualDevaluationPct ??
+        DEFAULT_APP_SETTINGS.simulatorPrefs!.annualDevaluationPct,
+      ...(saved?.simulatorPrefs?.monthlyContributionUah !== undefined
+        ? { monthlyContributionUah: saved.simulatorPrefs.monthlyContributionUah }
+        : {}),
+      plannedGoal: {
+        ...DEFAULT_PLANNED_GOAL_PREFS,
+        ...(saved?.simulatorPrefs?.plannedGoal ?? {}),
+      },
+    },
+  };
+}
+
 export async function getAppSettings(
   database: FinCoreDB = db,
 ): Promise<AppSettings> {
@@ -78,7 +127,7 @@ export async function getAppSettings(
     META_KEYS.SETTINGS,
     database,
   );
-  return { ...DEFAULT_APP_SETTINGS, ...saved };
+  return mergeAppSettings(saved);
 }
 
 export async function saveAppSettings(
@@ -101,6 +150,8 @@ export async function exportToJson(
       database.ovdpPayoutOverrides,
       database.loans,
       database.loanPayments,
+      database.physicalAssets,
+      database.bankTransactions,
       database.netWorthSnapshots,
       database.meta,
     ],
@@ -113,6 +164,8 @@ export async function exportToJson(
         ovdpPayoutOverrides,
         loans,
         loanPayments,
+        physicalAssets,
+        bankTransactions,
         netWorthSnapshots,
         settingsRecord,
       ] = await Promise.all([
@@ -123,14 +176,15 @@ export async function exportToJson(
         database.ovdpPayoutOverrides.toArray(),
         database.loans.toArray(),
         database.loanPayments.toArray(),
+        database.physicalAssets.toArray(),
+        database.bankTransactions.toArray(),
         database.netWorthSnapshots.toArray(),
         database.meta.get(META_KEYS.SETTINGS),
       ]);
 
-      const settings: AppSettings = {
-        ...DEFAULT_APP_SETTINGS,
-        ...((settingsRecord?.value as Partial<AppSettings> | undefined) ?? {}),
-      };
+      const settings = mergeAppSettings(
+        settingsRecord?.value as Partial<AppSettings> | undefined,
+      );
 
       return {
         schemaVersion: 1,
@@ -142,6 +196,8 @@ export async function exportToJson(
         ovdpPayoutOverrides,
         loans,
         loanPayments,
+        physicalAssets,
+        bankTransactions,
         netWorthSnapshots,
         settings,
       };
@@ -173,6 +229,18 @@ function assertValidBackup(data: FinCoreData): void {
       throw new Error(`Invalid backup payload: "${field}" must be an array.`);
     }
   }
+  if (
+    data.physicalAssets !== undefined &&
+    !Array.isArray(data.physicalAssets)
+  ) {
+    throw new Error('Invalid backup payload: "physicalAssets" must be an array.');
+  }
+  if (
+    data.bankTransactions !== undefined &&
+    !Array.isArray(data.bankTransactions)
+  ) {
+    throw new Error('Invalid backup payload: "bankTransactions" must be an array.');
+  }
 }
 
 export async function importFromJson(
@@ -182,10 +250,9 @@ export async function importFromJson(
   assertValidBackup(data);
 
   const now = new Date().toISOString();
-  const mergedSettings: AppSettings = {
-    ...DEFAULT_APP_SETTINGS,
-    ...(data.settings ?? {}),
-  };
+  const mergedSettings = mergeAppSettings(data.settings);
+  const physicalAssets = data.physicalAssets ?? [];
+  const bankTransactions = data.bankTransactions ?? [];
 
   await database.transaction(
     'rw',
@@ -197,6 +264,8 @@ export async function importFromJson(
       database.ovdpPayoutOverrides,
       database.loans,
       database.loanPayments,
+      database.physicalAssets,
+      database.bankTransactions,
       database.netWorthSnapshots,
       database.meta,
     ],
@@ -209,6 +278,8 @@ export async function importFromJson(
         database.ovdpPayoutOverrides.clear(),
         database.loans.clear(),
         database.loanPayments.clear(),
+        database.physicalAssets.clear(),
+        database.bankTransactions.clear(),
         database.netWorthSnapshots.clear(),
       ]);
 
@@ -233,6 +304,12 @@ export async function importFromJson(
           : Promise.resolve(),
         data.loanPayments.length > 0
           ? database.loanPayments.bulkPut(data.loanPayments)
+          : Promise.resolve(),
+        physicalAssets.length > 0
+          ? database.physicalAssets.bulkPut(physicalAssets)
+          : Promise.resolve(),
+        bankTransactions.length > 0
+          ? database.bankTransactions.bulkPut(bankTransactions)
           : Promise.resolve(),
         data.netWorthSnapshots.length > 0
           ? database.netWorthSnapshots.bulkPut(data.netWorthSnapshots)

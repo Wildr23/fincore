@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react';
+import { HelpModal } from './components/HelpModal';
 import { Layout, type NavTabId } from './components/Layout';
 import { SettingsModal } from './components/SettingsModal';
 import { useFinanceStore } from './hooks/useFinanceStore';
+import { BudgetPage } from './pages/BudgetPage';
 import { LoansPage } from './pages/LoansPage';
 import { OvdpPage } from './pages/OvdpPage';
 import { OverviewPage } from './pages/OverviewPage';
@@ -30,6 +32,7 @@ export function App() {
   const [displayCurrency, setDisplayCurrency] = useState<DisplayCurrency>('UAH');
   const [theme, setTheme] = useState<'light' | 'dark'>(getInitialTheme);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -69,6 +72,7 @@ export function App() {
       syncSnapshot={store.syncSnapshot}
       onSyncAction={handleSyncAction}
       onResolveConflict={store.resolveSyncConflict}
+      onOpenHelp={() => setHelpOpen(true)}
       onOpenSettings={() => setSettingsOpen(true)}
     >
       {store.isLoading ? (
@@ -79,6 +83,13 @@ export function App() {
         <>
           {activeTab === 'overview' && (
             <OverviewPage store={store} displayCurrency={displayCurrency} />
+          )}
+          {activeTab === 'budget' && (
+            <BudgetPage
+              store={store}
+              displayCurrency={displayCurrency}
+              onNavigateSimulator={() => setActiveTab('simulator')}
+            />
           )}
           {activeTab === 'ovdp' && (
             <OvdpPage store={store} displayCurrency={displayCurrency} />
@@ -98,6 +109,7 @@ export function App() {
       {settingsOpen && (
         <SettingsModal store={store} onClose={() => setSettingsOpen(false)} />
       )}
+      {helpOpen && <HelpModal onClose={() => setHelpOpen(false)} />}
     </Layout>
   );
 }

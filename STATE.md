@@ -1,27 +1,25 @@
 # FinCore State
 
 ## Completed Tasks
-- **Task 1: Domain Types, IndexedDB & Financial Engine** — verified (`vitest`: 7/7, `tsc -b`: 0, `oxlint`: 0).
-- **Task 2: Google Drive Sync, Market Data & Store Hook** — verified (`vitest`: 19/19, `tsc --noEmit`: 0, `oxlint`: 0).
-- **Task 3: App Shell, Overview, Portfolio & Settings** — verified (`tsc --noEmit`: 0, `oxlint`: 0, `vitest`: 19/19).
-- **Task 4: OVDP & Loans Screens** — verified (`tsc --noEmit`: 0, `oxlint`: 0, `vitest`: 19/19).
-- **Task 5: Interactive Mortgage Simulator, PWA Config & Build** — verified (`vitest`: 19/19, `oxlint`: 0, `npm run build`: 0, PWA `sw.js` + `manifest.webmanifest` generated).
-- **Fix: OAuth Session Persistence & JSON Import Auto-Sync** — verified (`tsc --noEmit`: 0, `vitest`: 22/22).
+- **Tasks 1–5**: Domain types, IndexedDB, Google Drive Sync, Market Data, Store, Overview/Portfolio/OVDP/Loans/Simulator UI, PWA build — verified.
+- **Task 6**: Financial Math Fixes, Dual Mortgage Coverage & USD Breakeven (`$/m²`) — verified.
+- **Task 7**: Physical Assets, Multi-Currency Loans & 4-Strategy What-If Goal Simulator — verified.
+- **Task 8: Browser PDF Importers (UKRSIBBANK & ICU Trade) + Monthly Cash-Flow («Бюджет»)** — verified (`vitest`: 33/33, `npm run build`: 0).
 
 ## Key Files & Exports
-- `vite.config.ts`, `index.html`, `public/pwa-icon.svg`: Tailwind v4 + `vite-plugin-pwa` («Капітал» standalone manifest, SVG icon, Workbox precache).
-- `src/utils/format.ts`: `DisplayCurrency`, `formatNumber`, `formatMoney`, `formatCompactMoney`, `formatPercent`, `formatRate`, `formatShortDate`, `formatDateTime`, `createId`.
-- `src/types/finance.ts`: Domain types (`CurrencyCode`, `FxSource`, `FxRates`, `FxTransaction`, `StockTransaction`, `OvdpIssue`, `OvdpPurchase`, `OvdpPayoutOverride`, `Loan`, `LoanPayment`, `NetWorthSnapshot`, `AppSettings`, `FinCoreData`, `DEFAULT_APP_SETTINGS`).
-- `src/db/database.ts`: `FinCoreDB`, `db`, `META_KEYS`, `getMetaValue`, `setMetaValue`, `getAppSettings`, `saveAppSettings`, `exportToJson`, `importFromJson`.
-- `src/utils/portfolioCalc.ts`, `src/utils/loanCalc.ts`, `src/utils/mortgageSimulator.ts`: `calcCashSummary`, `calcStockHoldings`, `calcOvdpPortfolio`, `calcLoanSummary`, `getTodayIsoDate`, `simulateMortgage`.
-- `src/services/googleDriveSync.ts` & `src/services/marketData.ts`: Drive sync (`googleDriveSync`, `GIS_SESSION_STORAGE_KEY`, `GisSession`, `pushToDrive`, silent refresh & `fincore_gis_session` persistence) + NBU/Monobank FX & stock quotes.
-- `src/hooks/useFinanceStore.ts`: `useFinanceStore` (`FinanceStore`, `NetWorthSummary`, auto-sync mutations, `importBackup` w/ pending mark + `pushToDrive`).
-- `src/components/Layout.tsx` & `src/components/SettingsModal.tsx`: App shell (`Layout`, `NavTabId`) and settings/backup modal.
-- `src/pages/OverviewPage.tsx`, `PortfolioPage.tsx`, `OvdpPage.tsx`, `LoansPage.tsx`: Core dashboard, portfolio, OVDP, and loans tabs.
-- `src/pages/SimulatorPage.tsx`: `SimulatorPage` (interactive controls, auto-loan redirect toggle w/ savings badge, KPI strip, Recharts dual-line `₴`/`$` chart w/ Crossing & `2036-10` step-up lines, collapsible sensitivity matrices).
-- `src/App.tsx`: All 5 tabs wired (`overview`, `ovdp`, `loans`, `simulator`, `portfolio`).
-- `README.md`: Local dev, Google Cloud OAuth Client ID setup, Cloudflare Pages & GitHub Pages deployment.
+- `src/types/finance.ts`: `BankTransaction`, `BankTransactionCategory`, `BankTransactionSource`, `BankCategoryRule`, `AppSettings` (w/ `icuInvestmentLimitUah`, `icuLimitUpdatedAt`, `bankCategoryRules`), `SimulatorPrefs` (w/ `monthlyContributionUah`), `FinCoreData` (w/ optional `bankTransactions`), `PhysicalAsset`, `Loan`, `PlannedGoalPrefs`.
+- `src/db/database.ts`: `FinCoreDB` (Dexie v3 w/ `bankTransactions` & `physicalAssets` stores), `mergeAppSettings`, `exportToJson`, `importFromJson` (defaults `physicalAssets: []`, `bankTransactions: []`).
+- `src/utils/pdfExtractor.ts`: `ensurePdfWorker` (`pdfjs-dist` worker `?url`), `extractPdfPagesText` (client-side PDF text extraction).
+- `src/utils/ukrsibPdfParser.ts`: `parseUkrsibPdf`, `parseUkrsibText`, `categorizeBankTransaction`, `buildBankTransactionId`, `parseUaNumber`, `dmyToIsoDate`.
+- `src/utils/icuPdfParser.ts`: `parseIcuReportPdf`, `parseIcuReportText`, `reconcileIcuReport` (Sections 2, 4, 6 + dedup + price-drift + reinvestment detection).
+- `src/utils/budgetCalc.ts`: `calcMonthSummary`, `calcMonthlyBudgetSeries`, `averageMonthlySummaries`, `BANK_CATEGORY_META`, `ALL_BANK_CATEGORIES`.
+- `src/hooks/useFinanceStore.ts`: `useFinanceStore` (`bankTransactions`, `saveBankTransaction`, `bulkSaveBankTransactions`, `deleteBankTransaction`, `bulkSaveOvdpPurchases`, `bulkSaveOvdpPayoutOverrides`, `physicalAssets`, `netWorthSummary`).
+- `src/pages/BudgetPage.tsx`: Monthly Cash-Flow «Бюджет» tab, UKRSIB PDF dry-run import modal, «Чи вистачає ЗП?» traffic-light card, one-click push to Simulator, Recharts trend chart, transaction table w/ 1-tap category switcher & custom keyword rules.
+- `src/components/IcuImportModal.tsx`: ICU Trade PDF dry-run preview (new trades w/ reinvestment toggle, optional price reconciliation, Section 4 coupon confirm, Section 6 limit).
+- `src/components/HelpModal.tsx`: Monthly routines checklist modal (`?` button in `Layout.tsx` header).
+- `src/pages/OvdpPage.tsx`: Header bar w/ **Ліміт ICU** pill badge & **Імпорт PDF-звіту ICU** button.
+- `src/pages/SimulatorPage.tsx`: Reads persisted `simulatorPrefs.monthlyContributionUah`.
+- `src/utils/__tests__/pdfParsers.test.ts`: Unit tests for UKRSIB parser, ICU parser/reconciliation, and budget cash-flow calculations.
 
 ## Next Task Readiness
-- All 5 planned tasks complete and production-ready (`dist/` built cleanly).
-- Note: Node/npx resides at `C:\Program Files\nodejs` if not in default shell PATH.
+- Task 8 complete and verified. Note: Node/npx resides at `C:\Program Files\nodejs` if not in default shell PATH.

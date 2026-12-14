@@ -8,6 +8,55 @@ export type OvdpPayoutKey = `${string}_${string}`;
 
 export type LoanType = 'AUTO' | 'MORTGAGE';
 
+export type LoanCurrency = 'UAH' | 'USD';
+
+export type LoanScheduleType = 'ANNUITY' | 'CLASSIC' | 'FIXED_EQUAL';
+
+export type PhysicalAssetCategory = 'REAL_ESTATE' | 'VEHICLE' | 'OTHER';
+
+export type BankTransactionCategory =
+  | 'SALARY'
+  | 'CREDIT_EOSELIA'
+  | 'CREDIT_SUZUKI'
+  | 'INSURANCE'
+  | 'OVDP_TRANSFER'
+  | 'LIVING'
+  | 'OTHER_INCOME';
+
+export type BankTransactionSource = 'UKRSIB_PDF' | 'MANUAL';
+
+export interface BankTransaction {
+  id: string;
+  date: string; // ISO YYYY-MM-DD
+  month: string; // YYYY-MM
+  amountUah: number; // positive = inflow, negative = outflow
+  originalCurrency: CurrencyCode;
+  originalAmount: number;
+  category: BankTransactionCategory;
+  description: string;
+  bankCategory: string;
+  source: BankTransactionSource;
+}
+
+export interface BankCategoryRule {
+  keyword: string;
+  category: BankTransactionCategory;
+  direction?: 'IN' | 'OUT' | 'ANY';
+}
+
+export interface PhysicalAsset {
+  id: string;
+  name: string;
+  category: PhysicalAssetCategory;
+  valuationCurrency: CurrencyCode;
+  estimatedValue: number;
+  areaSqm?: number;
+  annualChangePct?: number; // e.g., -8 for vehicle depreciation
+  linkedLoanId?: string;
+  purchaseDate?: string; // ISO YYYY-MM-DD
+  notes?: string;
+}
+
 export interface FxRates {
   usdUah: number;
   eurUah: number;
@@ -68,6 +117,7 @@ export interface Loan {
   id: string;
   name: string;
   type: LoanType;
+  currency?: LoanCurrency; // defaults to 'UAH'
   contractNumber: string;
   contractDate: string; // ISO YYYY-MM-DD
   totalAssetCostUah: number;
@@ -77,6 +127,8 @@ export interface Loan {
   rateInitialPct: number;
   rateStepUpPct?: number;
   rateStepUpDate?: string; // ISO YYYY-MM-DD
+  areaSqm?: number;
+  downPaymentUsd?: number;
   isActive: boolean;
 }
 
@@ -108,6 +160,32 @@ export interface NetWorthSnapshot {
   eurRate: number;
 }
 
+export type PlannedGoalStrategy =
+  | 'WITHDRAW_OVDP'
+  | 'SAVE_USD'
+  | 'SAVE_UAH'
+  | 'LOAN';
+
+export interface PlannedGoalPrefs {
+  enabled: boolean;
+  name: string;
+  amount: number;
+  currency: 'USD' | 'UAH';
+  targetDate: string; // YYYY-MM
+  selectedStrategy: PlannedGoalStrategy;
+  loanCurrency: LoanCurrency;
+  termMonths: number;
+  annualRatePct: number;
+  monthlyFeePct: number;
+  scheduleType: 'ANNUITY' | 'CLASSIC';
+}
+
+export interface SimulatorPrefs {
+  annualDevaluationPct: number;
+  monthlyContributionUah?: number;
+  plannedGoal?: PlannedGoalPrefs;
+}
+
 export interface AppSettings {
   activeFxSource: FxSource;
   manualUsdRate: number;
@@ -116,6 +194,10 @@ export interface AppSettings {
   ovdpGoalUah: number;
   finnhubKey: string;
   googleClientId: string;
+  simulatorPrefs?: SimulatorPrefs;
+  icuInvestmentLimitUah?: number;
+  icuLimitUpdatedAt?: string;
+  bankCategoryRules?: BankCategoryRule[];
 }
 
 export interface MetaRecord<T = unknown> {
@@ -134,9 +216,25 @@ export interface FinCoreData {
   ovdpPayoutOverrides: OvdpPayoutOverride[];
   loans: Loan[];
   loanPayments: LoanPayment[];
+  physicalAssets?: PhysicalAsset[];
+  bankTransactions?: BankTransaction[];
   netWorthSnapshots: NetWorthSnapshot[];
   settings: AppSettings;
 }
+
+export const DEFAULT_PLANNED_GOAL_PREFS: PlannedGoalPrefs = {
+  enabled: false,
+  name: 'Ремонт квартири',
+  amount: 15_000,
+  currency: 'USD',
+  targetDate: '2028-05',
+  selectedStrategy: 'WITHDRAW_OVDP',
+  loanCurrency: 'UAH',
+  termMonths: 24,
+  annualRatePct: 18,
+  monthlyFeePct: 0,
+  scheduleType: 'ANNUITY',
+};
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   activeFxSource: 'NBU',
@@ -146,4 +244,8 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   ovdpGoalUah: 0,
   finnhubKey: '',
   googleClientId: '',
+  simulatorPrefs: {
+    annualDevaluationPct: 5,
+    plannedGoal: DEFAULT_PLANNED_GOAL_PREFS,
+  },
 };

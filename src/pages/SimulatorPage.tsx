@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Home,
   Landmark,
   Percent,
   RefreshCw,
@@ -13,10 +14,15 @@ import {
   Sparkles,
   TrendingDown,
   TrendingUp,
+  Trophy,
+  Wrench,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import {
+  Bar,
+  BarChart,
   CartesianGrid,
+  Legend,
   Line,
   LineChart,
   ReferenceLine,
@@ -27,6 +33,12 @@ import {
 } from 'recharts';
 import type { FinanceStore } from '../hooks/useFinanceStore';
 import {
+  DEFAULT_PLANNED_GOAL_PREFS,
+  type LoanCurrency,
+  type PlannedGoalPrefs,
+  type PlannedGoalStrategy,
+} from '../types/finance';
+import {
   formatCompactMoney,
   formatMoney,
   formatNumber,
@@ -35,7 +47,10 @@ import {
   formatShortDate,
   type DisplayCurrency,
 } from '../utils/format';
-import type { MortgageSimPoint } from '../utils/mortgageSimulator';
+import type {
+  GoalStrategyPoint,
+  MortgageSimPoint,
+} from '../utils/mortgageSimulator';
 
 export interface SimulatorPageProps {
   store: FinanceStore;
@@ -65,7 +80,7 @@ function formatDurationUk(totalMonths: number): string {
 
 interface CustomTooltipProps {
   active?: boolean;
-  payload?: Array<{ payload: MortgageSimPoint }>;
+  payload?: Array<{ payload: MortgageSimPoint | GoalStrategyPoint }>;
   chartCurrency: DisplayCurrency;
 }
 
@@ -82,8 +97,14 @@ function SimulatorChartTooltip({
     return null;
   }
 
-  const balPrimary =
-    chartCurrency === 'UAH' ? point.remainingBalanceUah : point.remainingBalanceUsd;
+  const goalPoint = 'totalDebtUah' in point ? point : null;
+  const balPrimary = goalPoint
+    ? chartCurrency === 'UAH'
+      ? goalPoint.totalDebtUah
+      : goalPoint.totalDebtUsd
+    : chartCurrency === 'UAH'
+      ? point.remainingBalanceUah
+      : point.remainingBalanceUsd;
   const potPrimary = chartCurrency === 'UAH' ? point.potUah : point.potUsd;
   const diff = potPrimary - balPrimary;
 
@@ -101,12 +122,28 @@ function SimulatorChartTooltip({
         <div className="flex items-center justify-between gap-4">
           <span className="flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
             <span className="h-2 w-2 rounded-full bg-rose-500" />
-            Залишок іпотеки
+            {goalPoint && goalPoint.plannedLoanRemainingUah > 0
+              ? 'Усі борги (іпотека + ціль)'
+              : 'Залишок іпотеки'}
           </span>
           <span className="font-semibold tabular-nums text-rose-600 dark:text-rose-400">
             {formatMoney(balPrimary, chartCurrency, 0)}
           </span>
         </div>
+        {goalPoint && goalPoint.plannedLoanRemainingUah > 0 && (
+          <div className="flex items-center justify-between gap-4 text-[11px] text-amber-600 dark:text-amber-400">
+            <span>У т.ч. кредит на ціль</span>
+            <span className="tabular-nums">
+              {formatMoney(
+                chartCurrency === 'UAH'
+                  ? goalPoint.plannedLoanRemainingUah
+                  : goalPoint.plannedLoanRemainingUsd,
+                chartCurrency,
+                0,
+              )}
+            </span>
+          </div>
+        )}
         <div className="flex items-center justify-between gap-4">
           <span className="flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
             <span className="h-2 w-2 rounded-full bg-emerald-500" />
@@ -129,12 +166,28 @@ function SimulatorChartTooltip({
           </span>
         </div>
         <div className="flex items-center justify-between gap-4 text-[11px] text-slate-500 dark:text-slate-400">
-          <span>Внесок / дохід</span>
+          <span>Внесок / дохід ОВДП</span>
           <span className="tabular-nums">
             +{formatMoney(point.totalContributionUah, 'UAH', 0)} / +
             {formatMoney(point.incomeUah, 'UAH', 0)}
           </span>
         </div>
+        {goalPoint && goalPoint.goalOutflowUah > 0 && (
+          <div className="flex items-center justify-between gap-4 text-[11px] text-indigo-600 dark:text-indigo-400">
+            <span>На ціль у цьому міс.</span>
+            <span className="tabular-nums">
+              {formatMoney(goalPoint.goalOutflowUah, 'UAH', 0)}
+            </span>
+          </div>
+        )}
+        {goalPoint && goalPoint.goalWithdrawalUah > 0 && (
+          <div className="flex items-center justify-between gap-4 text-[11px] text-rose-600 dark:text-rose-400">
+            <span>Зняття з ОВДП на ціль</span>
+            <span className="tabular-nums">
+              −{formatMoney(goalPoint.goalWithdrawalUah, 'UAH', 0)}
+            </span>
+          </div>
+        )}
         {point.autoRedirectUah > 0 && (
           <div className="flex items-center justify-between gap-4 text-[11px] text-indigo-600 dark:text-indigo-400">
             <span>У т.ч. автокредит</span>
@@ -158,18 +211,46 @@ export function SimulatorPage({ store, displayCurrency }: SimulatorPageProps) {
     mortgageLoanSummary,
     autoLoanSummary,
     activeRates,
+    settings,
+    saveLoan,
+    updateSettings,
     runMortgageSimulation,
   } = store;
 
-  const syncedOvdpPotUah = Math.round(ovdpSummary.futurePayoutsUah);
+  const syncedOvdpPotUah = Math.round(ovdpSummary.currentMarketValueUah);
 
   const [potMode, setPotMode] = useState<'auto' | 'manual'>('auto');
   const [manualPotUah, setManualPotUah] = useState<number>(syncedOvdpPotUah);
-  const [monthlyContributionUah, setMonthlyContributionUah] = useState<number>(30_000);
+  const [monthlyContributionUah, setMonthlyContributionUah] = useState<number>(
+    () => settings.simulatorPrefs?.monthlyContributionUah ?? 30_000,
+  );
   const [annualYieldPct, setAnnualYieldPct] = useState<number>(12.35);
-  const [annualDevaluationPct, setAnnualDevaluationPct] = useState<number>(5);
+  const [annualDevaluationPct, setAnnualDevaluationPct] = useState<number>(
+    () => settings.simulatorPrefs?.annualDevaluationPct ?? 5,
+  );
   const [taxPct, setTaxPct] = useState<number>(0);
   const [redirectAutoLoan, setRedirectAutoLoan] = useState<boolean>(false);
+  const [areaSqmInput, setAreaSqmInput] = useState<string>(() =>
+    String(mortgageLoanSummary?.loan.areaSqm ?? 61),
+  );
+  const [plannedGoal, setPlannedGoal] = useState<PlannedGoalPrefs>(() => ({
+    ...DEFAULT_PLANNED_GOAL_PREFS,
+    ...(settings.simulatorPrefs?.plannedGoal ?? {}),
+  }));
+
+  const updatePlannedGoal = (patch: Partial<PlannedGoalPrefs>) => {
+    setPlannedGoal((prev) => {
+      const next: PlannedGoalPrefs = { ...prev, ...patch };
+      void updateSettings({
+        simulatorPrefs: {
+          ...settings.simulatorPrefs,
+          annualDevaluationPct,
+          plannedGoal: next,
+        },
+      });
+      return next;
+    });
+  };
 
   const [chartCurrency, setChartCurrency] = useState<DisplayCurrency>(displayCurrency);
   const [showYieldMatrix, setShowYieldMatrix] = useState<boolean>(false);
@@ -177,6 +258,12 @@ export function SimulatorPage({ store, displayCurrency }: SimulatorPageProps) {
 
   const effectiveStartPotUah =
     potMode === 'auto' ? syncedOvdpPotUah : Math.max(0, manualPotUah);
+
+  const parsedAreaSqm = Number(areaSqmInput.replace(',', '.'));
+  const effectiveAreaSqm =
+    Number.isFinite(parsedAreaSqm) && parsedAreaSqm > 0
+      ? parsedAreaSqm
+      : (mortgageLoanSummary?.loan.areaSqm ?? 61);
 
   const hasActiveAutoLoan = Boolean(autoLoanSummary?.loan.isActive);
 
@@ -189,6 +276,8 @@ export function SimulatorPage({ store, displayCurrency }: SimulatorPageProps) {
         taxPct,
         annualDevaluationPct,
         redirectAutoLoan: false,
+        areaSqm: effectiveAreaSqm,
+        plannedGoal,
       }),
     [
       runMortgageSimulation,
@@ -197,6 +286,8 @@ export function SimulatorPage({ store, displayCurrency }: SimulatorPageProps) {
       annualYieldPct,
       taxPct,
       annualDevaluationPct,
+      effectiveAreaSqm,
+      plannedGoal,
     ],
   );
 
@@ -211,6 +302,8 @@ export function SimulatorPage({ store, displayCurrency }: SimulatorPageProps) {
       taxPct,
       annualDevaluationPct,
       redirectAutoLoan: true,
+      areaSqm: effectiveAreaSqm,
+      plannedGoal,
     });
   }, [
     hasActiveAutoLoan,
@@ -221,6 +314,8 @@ export function SimulatorPage({ store, displayCurrency }: SimulatorPageProps) {
     annualYieldPct,
     taxPct,
     annualDevaluationPct,
+    effectiveAreaSqm,
+    plannedGoal,
   ]);
 
   const sim = redirectAutoLoan && hasActiveAutoLoan ? simWithRedirect : simNoRedirect;
@@ -293,10 +388,47 @@ export function SimulatorPage({ store, displayCurrency }: SimulatorPageProps) {
       ? crossing.remainingBalanceUah / crossing.usdRate
       : 0;
 
-  const coverageCapped = Math.min(100, Math.max(0, sim.interestCoverage12mPct));
-  const capitalGapUah = Math.max(0, sim.fullCoverageCapitalUah - effectiveStartPotUah);
-  const fullCoverageUsd =
-    activeRates.usdUah > 0 ? sim.fullCoverageCapitalUah / activeRates.usdUah : 0;
+  const interestCoverageCapped = Math.min(100, Math.max(0, sim.interestCoverage12mPct));
+  const totalPaymentCoverageCapped = Math.min(
+    100,
+    Math.max(0, sim.totalPaymentCoverage12mPct),
+  );
+
+  const goalComparison = sim.plannedGoalComparison;
+  const activeGoalStrategy =
+    goalComparison?.strategies[plannedGoal.selectedStrategy] ?? null;
+  const activeCashFlowData =
+    goalComparison?.cashFlowByStrategy[plannedGoal.selectedStrategy] ?? [];
+  const peakCashFlowPoint = useMemo(() => {
+    if (activeCashFlowData.length === 0) {
+      return null;
+    }
+    return activeCashFlowData.reduce((best, cur) =>
+      cur.totalOutflowUah > best.totalOutflowUah ? cur : best,
+    );
+  }, [activeCashFlowData]);
+
+  const chartSeries = activeGoalStrategy ? activeGoalStrategy.series : sim.series;
+  const chartDebtKey = activeGoalStrategy
+    ? chartCurrency === 'UAH'
+      ? 'totalDebtUah'
+      : 'totalDebtUsd'
+    : chartCurrency === 'UAH'
+      ? 'remainingBalanceUah'
+      : 'remainingBalanceUsd';
+  const chartCrossingDate = activeGoalStrategy
+    ? activeGoalStrategy.debtFreeDate
+    : crossing?.date ?? null;
+
+  const handlePersistAreaSqm = () => {
+    if (!mortgageLoan) {
+      return;
+    }
+    const parsed = Number(areaSqmInput.replace(',', '.'));
+    if (Number.isFinite(parsed) && parsed > 0 && parsed !== mortgageLoan.areaSqm) {
+      void saveLoan({ ...mortgageLoan, areaSqm: parsed });
+    }
+  };
 
   const handleSwitchPotMode = (mode: 'auto' | 'manual') => {
     if (mode === 'manual' && potMode === 'auto') {
@@ -630,6 +762,355 @@ export function SimulatorPage({ store, displayCurrency }: SimulatorPageProps) {
         </div>
       </section>
 
+      {/* 4-Strategy "What-If" Major Goal / Renovation Planner */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900 sm:p-5">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-start gap-3">
+            <div
+              className={`mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
+                plannedGoal.enabled
+                  ? 'bg-emerald-600 text-white'
+                  : 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+              }`}
+            >
+              <Wrench className="h-5 w-5" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                  Планована ціль / Ремонт (What-If)
+                </h2>
+                {plannedGoal.enabled && goalComparison && (
+                  <span className="rounded-full bg-emerald-500/12 px-2.5 py-0.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                    ≈ {formatMoney(goalComparison.goalUahAtTargetDate, 'UAH', 0)} у{' '}
+                    {formatMonthYear(goalComparison.targetMonthDueDate)} (@{' '}
+                    {formatRate(goalComparison.fxRateAtTargetDate)} ₴/$)
+                  </span>
+                )}
+              </div>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                Порівняння 4 стратегій фінансування без змін у реальному портфелі та кредитах
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={plannedGoal.enabled}
+            onClick={() => updatePlannedGoal({ enabled: !plannedGoal.enabled })}
+            className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition focus:outline-none ${
+              plannedGoal.enabled
+                ? 'bg-emerald-600'
+                : 'bg-slate-300 dark:bg-slate-700'
+            }`}
+          >
+            <span
+              className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition ${
+                plannedGoal.enabled ? 'translate-x-6' : 'translate-x-1'
+              }`}
+            />
+          </button>
+        </div>
+
+        {plannedGoal.enabled && (
+          <div className="mt-4 space-y-4 border-t border-slate-100 pt-4 dark:border-slate-800">
+            {/* Goal Inputs */}
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <label className="block">
+                <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                  Назва цілі
+                </span>
+                <input
+                  type="text"
+                  value={plannedGoal.name}
+                  onChange={(e) => updatePlannedGoal({ name: e.target.value })}
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                />
+              </label>
+
+              <label className="block">
+                <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                  Сума цілі
+                </span>
+                <div className="mt-1 flex gap-1.5">
+                  <input
+                    type="number"
+                    min={100}
+                    step={500}
+                    value={plannedGoal.amount}
+                    onChange={(e) =>
+                      updatePlannedGoal({
+                        amount: Math.max(0, Number(e.target.value) || 0),
+                      })
+                    }
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-semibold tabular-nums text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                  />
+                  <select
+                    value={plannedGoal.currency}
+                    onChange={(e) =>
+                      updatePlannedGoal({
+                        currency: e.target.value as 'USD' | 'UAH',
+                      })
+                    }
+                    className="rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs font-semibold text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                  >
+                    <option value="USD">$</option>
+                    <option value="UAH">₴</option>
+                  </select>
+                </div>
+              </label>
+
+              <label className="block">
+                <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                  Цільова дата (місяць)
+                </span>
+                <input
+                  type="month"
+                  value={plannedGoal.targetDate}
+                  onChange={(e) =>
+                    updatePlannedGoal({ targetDate: e.target.value })
+                  }
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                />
+              </label>
+
+              <label className="block">
+                <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                  Активна стратегія на графіку
+                </span>
+                <select
+                  value={plannedGoal.selectedStrategy}
+                  onChange={(e) =>
+                    updatePlannedGoal({
+                      selectedStrategy: e.target.value as PlannedGoalStrategy,
+                    })
+                  }
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                >
+                  <option value="WITHDRAW_OVDP">Зняти з ОВДП у дату X</option>
+                  <option value="SAVE_USD">Збирати окремо в $</option>
+                  <option value="SAVE_UAH">Збирати в ₴ під 0%</option>
+                  <option value="LOAN">Кредит у дату X</option>
+                </select>
+              </label>
+            </div>
+
+            {/* Loan Strategy Parameters */}
+            <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/40">
+              <div className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                Параметри стратегії «Кредит у дату X»
+              </div>
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
+                <label className="block">
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Валюта кредиту
+                  </span>
+                  <select
+                    value={plannedGoal.loanCurrency}
+                    onChange={(e) =>
+                      updatePlannedGoal({
+                        loanCurrency: e.target.value as LoanCurrency,
+                      })
+                    }
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs font-semibold text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+                  >
+                    <option value="UAH">UAH (₴)</option>
+                    <option value="USD">USD ($)</option>
+                  </select>
+                </label>
+
+                <label className="block">
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Термін (міс.)
+                  </span>
+                  <input
+                    type="number"
+                    min={3}
+                    max={120}
+                    value={plannedGoal.termMonths}
+                    onChange={(e) =>
+                      updatePlannedGoal({
+                        termMonths: Math.max(1, Number(e.target.value) || 24),
+                      })
+                    }
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs font-semibold tabular-nums text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+                  />
+                </label>
+
+                <label className="block">
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Ставка (%/рік)
+                  </span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    step={0.5}
+                    value={plannedGoal.annualRatePct}
+                    onChange={(e) =>
+                      updatePlannedGoal({
+                        annualRatePct: Math.max(0, Number(e.target.value) || 0),
+                      })
+                    }
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs font-semibold tabular-nums text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+                  />
+                </label>
+
+                <label className="block">
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Комісія (%/міс)
+                  </span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={10}
+                    step={0.1}
+                    value={plannedGoal.monthlyFeePct}
+                    onChange={(e) =>
+                      updatePlannedGoal({
+                        monthlyFeePct: Math.max(0, Number(e.target.value) || 0),
+                      })
+                    }
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs font-semibold tabular-nums text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+                  />
+                </label>
+
+                <label className="block">
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Графік
+                  </span>
+                  <select
+                    value={plannedGoal.scheduleType}
+                    onChange={(e) =>
+                      updatePlannedGoal({
+                        scheduleType: e.target.value as 'ANNUITY' | 'CLASSIC',
+                      })
+                    }
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs font-semibold text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+                  >
+                    <option value="ANNUITY">Ануїтет</option>
+                    <option value="CLASSIC">Класичний</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            {/* 4-Row Strategy Comparison Table */}
+            {goalComparison && (
+              <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+                <table className="w-full min-w-[560px] border-collapse text-left text-xs">
+                  <thead className="border-b border-slate-200 bg-slate-50/80 text-[11px] uppercase text-slate-500 dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-400">
+                    <tr>
+                      <th className="px-3.5 py-2.5 font-semibold">Стратегія</th>
+                      <th className="px-3.5 py-2.5 font-semibold">
+                        Свобода від УСІХ боргів
+                      </th>
+                      <th className="px-3.5 py-2.5 font-semibold">
+                        Переплата / Дефіцит
+                      </th>
+                      <th className="px-3.5 py-2.5 text-right font-semibold">
+                        Вердикт
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {goalComparison.orderedStrategies.map((row) => {
+                      const isSelected =
+                        plannedGoal.selectedStrategy === row.strategy;
+                      return (
+                        <tr
+                          key={row.strategy}
+                          onClick={() =>
+                            updatePlannedGoal({ selectedStrategy: row.strategy })
+                          }
+                          className={`cursor-pointer transition ${
+                            isSelected
+                              ? 'bg-emerald-500/8 dark:bg-emerald-500/12'
+                              : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                          }`}
+                        >
+                          <td className="px-3.5 py-3">
+                            <div className="flex items-center gap-2">
+                              <span
+                                className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                                  isSelected
+                                    ? 'bg-emerald-600 ring-2 ring-emerald-500/30'
+                                    : 'bg-slate-300 dark:bg-slate-600'
+                                }`}
+                              />
+                              <span className="font-semibold text-slate-900 dark:text-white">
+                                {row.label}
+                              </span>
+                            </div>
+                            {row.monthlyGoalBurdenUah > 0 && (
+                              <div className="mt-0.5 pl-4.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                                ~{formatMoney(row.monthlyGoalBurdenUah, 'UAH', 0)}/міс
+                              </div>
+                            )}
+                          </td>
+
+                          <td className="px-3.5 py-3 tabular-nums">
+                            <div className="font-semibold text-slate-900 dark:text-white">
+                              {row.debtFreeDate
+                                ? formatShortDate(row.debtFreeDate)
+                                : 'Не перекривається'}
+                            </div>
+                            {row.deltaMonthsVsBaseline !== null && (
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                {row.deltaMonthsVsBaseline >= 0
+                                  ? `+${row.deltaMonthsVsBaseline}`
+                                  : row.deltaMonthsVsBaseline}{' '}
+                                міс. vs базовий
+                              </div>
+                            )}
+                          </td>
+
+                          <td className="px-3.5 py-3 tabular-nums">
+                            {row.loanOverpaymentUah > 0 && (
+                              <div className="font-medium text-rose-600 dark:text-rose-400">
+                                Переплата:{' '}
+                                {formatMoney(row.loanOverpaymentUah, 'UAH', 0)}
+                              </div>
+                            )}
+                            {row.extraBudgetShortfallUah > 0 && (
+                              <div className="font-medium text-amber-600 dark:text-amber-400">
+                                Дефіцит бюджету:{' '}
+                                {formatMoney(row.extraBudgetShortfallUah, 'UAH', 0)}
+                              </div>
+                            )}
+                            {row.loanOverpaymentUah === 0 &&
+                              row.extraBudgetShortfallUah === 0 && (
+                                <span className="text-slate-500 dark:text-slate-400">
+                                  Без переплат і дефіциту
+                                </span>
+                              )}
+                          </td>
+
+                          <td className="px-3.5 py-3 text-right">
+                            {row.isOptimal ? (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white shadow-xs">
+                                <Trophy className="h-3 w-3" />
+                                Найвигідніше за поточним курсом/ставкою
+                              </span>
+                            ) : (
+                              <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 tabular-nums">
+                                Залишок:{' '}
+                                {formatMoney(row.netSurplusAtFreedomUah, 'UAH', 0, true)}
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
       {/* KPI Strip */}
       <section className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
         {/* 1. Payoff Date */}
@@ -709,43 +1190,178 @@ export function SimulatorPage({ store, displayCurrency }: SimulatorPageProps) {
           </div>
         </div>
 
-        {/* 5. 12m Interest Coverage */}
+        {/* 5. 0% Mortgage Milestone (Interest Coverage) */}
         <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
-            <span>Покриття відсотків за 12 міс</span>
+            <span>0% іпотека (покриття відсотків)</span>
             <Percent className="h-4 w-4 text-indigo-500" />
           </div>
-          <div className="mt-2 flex items-baseline justify-between">
+          <div className="mt-2 flex items-baseline justify-between gap-2">
             <span className="text-2xl font-bold tabular-nums text-slate-900 dark:text-white">
-              {formatPercent(sim.interestCoverage12mPct, 1)}
+              {formatMoney(sim.fullCoverageCapitalUah, 'UAH', 0)}
             </span>
-            <span className="text-xs tabular-nums text-slate-500 dark:text-slate-400">
-              {formatCompactMoney(sim.annualPotIncomeUah, 'UAH')} /{' '}
-              {formatCompactMoney(sim.next12mInterestUah, 'UAH')}
+            <span className="text-xs font-semibold tabular-nums text-indigo-600 dark:text-indigo-400">
+              {formatPercent(sim.interestCoverage12mPct, 1)}
             </span>
           </div>
           <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
             <div
               className="h-full rounded-full bg-indigo-500 transition-all"
-              style={{ width: `${coverageCapped}%` }}
+              style={{ width: `${interestCoverageCapped}%` }}
             />
+          </div>
+          <div className="mt-1.5 text-xs tabular-nums text-slate-500 dark:text-slate-400">
+            {sim.remainingForInterestCoverageUah > 0
+              ? `Ще потрібно ${formatMoney(sim.remainingForInterestCoverageUah, 'UAH', 0)} (≈ ${formatMoney(sim.remainingForInterestCoverageUsd, 'USD', 0)})`
+              : 'Відсотки іпотеки повністю перекриті доходом ОВДП'}
           </div>
         </div>
 
-        {/* 6. Capital for 100% Interest Coverage */}
+        {/* 6. Self-Paying Mortgage Milestone (100% of Payment: Principal + Interest) */}
         <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
-            <span>Капітал для 100% покриття</span>
-            <TrendingUp className="h-4 w-4 text-indigo-500" />
+            <span>Самоокупна іпотека (100% платежу)</span>
+            <TrendingUp className="h-4 w-4 text-emerald-500" />
           </div>
-          <div className="mt-2 text-2xl font-bold tabular-nums text-slate-900 dark:text-white">
-            {formatMoney(sim.fullCoverageCapitalUah, 'UAH', 0)}
+          <div className="mt-2 flex items-baseline justify-between gap-2">
+            <span className="text-2xl font-bold tabular-nums text-slate-900 dark:text-white">
+              {formatMoney(sim.selfPayingCapitalUah, 'UAH', 0)}
+            </span>
+            <span className="text-xs font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+              {formatPercent(sim.totalPaymentCoverage12mPct, 1)}
+            </span>
           </div>
-          <div className="mt-1 text-xs tabular-nums text-slate-500 dark:text-slate-400">
-            {capitalGapUah > 0
-              ? `Ще потрібно ${formatMoney(capitalGapUah, 'UAH', 0)} (≈ ${formatMoney(fullCoverageUsd, 'USD', 0)})`
-              : 'Відсотки іпотеки повністю перекриті доходом ОВДП'}
+          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+            <div
+              className="h-full rounded-full bg-emerald-500 transition-all"
+              style={{ width: `${totalPaymentCoverageCapped}%` }}
+            />
           </div>
+          <div className="mt-1.5 text-xs tabular-nums text-slate-500 dark:text-slate-400">
+            {sim.remainingForSelfPayingUah > 0
+              ? `Ще потрібно ${formatMoney(sim.remainingForSelfPayingUah, 'UAH', 0)} (≈ ${formatMoney(sim.remainingForSelfPayingUsd, 'USD', 0)})`
+              : 'Дохід ОВДП повністю покриває тіло + відсотки'}
+          </div>
+        </div>
+      </section>
+
+      {/* Mortgage USD Breakeven & Effective $/m² Block */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900 sm:p-5">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-start gap-2.5">
+            <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-500/12 text-emerald-600 dark:text-emerald-400">
+              <Home className="h-4.5 w-4.5" />
+            </div>
+            <div>
+              <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                Доларова беззбитковість іпотеки ($/м²)
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                Ціна купівлі:{' '}
+                <strong className="text-slate-700 dark:text-slate-200">
+                  {formatMoney(sim.usdBreakeven.purchasePricePerSqmUsd, 'USD', 0)}/м²
+                </strong>{' '}
+                (внесок {formatMoney(sim.usdBreakeven.downPaymentUsd, 'USD', 0)} + тіло{' '}
+                {formatMoney(sim.usdBreakeven.principalUsdAtPurchase, 'USD', 0)})
+              </p>
+            </div>
+          </div>
+
+          <label className="inline-flex items-center gap-2 self-start rounded-xl border border-slate-200 bg-slate-50/80 px-3 py-1.5 text-xs font-medium text-slate-600 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300 sm:self-auto">
+            <span>Площа:</span>
+            <input
+              type="number"
+              step="0.1"
+              min="1"
+              value={areaSqmInput}
+              onChange={(e) => setAreaSqmInput(e.target.value)}
+              onBlur={handlePersistAreaSqm}
+              className="w-16 rounded-md border border-slate-300 bg-white px-2 py-0.5 text-right text-xs font-semibold tabular-nums text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-600 dark:bg-slate-900 dark:text-white"
+            />
+            <span>м²</span>
+          </label>
+        </div>
+
+        <div className="mt-4 grid grid-cols-1 gap-3.5 md:grid-cols-2">
+          {(
+            [
+              {
+                key: 'fullTerm',
+                title: 'Повний строк (20 років)',
+                badge: `${annualDevaluationPct}%/рік девальвація`,
+                data: sim.usdBreakeven.fullTerm,
+              },
+              {
+                key: 'earlyPayoff',
+                title: 'Раннє закриття з ОВДП',
+                badge: crossing
+                  ? `Закриття ${formatShortDate(crossing.date)}`
+                  : 'Без перетину (як повний строк)',
+                data: sim.usdBreakeven.earlyPayoff,
+              },
+            ] as const
+          ).map(({ key, title, badge, data }) => {
+            const isCheaperOrEqual = data.deltaPricePerSqmUsd <= 0;
+            return (
+              <div
+                key={key}
+                className="rounded-xl border border-slate-200/80 bg-slate-50/60 p-4 dark:border-slate-800 dark:bg-slate-950/40"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-sm font-semibold text-slate-900 dark:text-white">
+                    {title}
+                  </span>
+                  <span className="rounded-full bg-slate-200/80 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                    {badge}
+                  </span>
+                </div>
+
+                <div className="mt-3 grid grid-cols-3 gap-2.5">
+                  <div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Ефективна $/м²
+                    </div>
+                    <div className="mt-0.5 text-base font-bold tabular-nums text-slate-900 dark:text-white">
+                      {formatMoney(data.effectivePricePerSqmUsd, 'USD', 0)}
+                    </div>
+                    <div
+                      className={`text-[11px] font-semibold tabular-nums ${
+                        isCheaperOrEqual
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-rose-600 dark:text-rose-400'
+                      }`}
+                    >
+                      {formatMoney(data.deltaPricePerSqmUsd, 'USD', 0, true)}/м²
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Курс беззбитк.
+                    </div>
+                    <div className="mt-0.5 text-base font-bold tabular-nums text-indigo-600 dark:text-indigo-400">
+                      {formatRate(data.avgBreakevenUsdRate)}
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      ₴/$ середній
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Беззбитк. девал.
+                    </div>
+                    <div className="mt-0.5 text-base font-bold tabular-nums text-amber-600 dark:text-amber-400">
+                      {formatPercent(data.breakevenAnnualDevaluationPct, 2)}
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      %/рік
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
         </div>
       </section>
 
@@ -754,10 +1370,14 @@ export function SimulatorPage({ store, displayCurrency }: SimulatorPageProps) {
         <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-              Залишок іпотеки vs Портфель ОВДП
+              {activeGoalStrategy
+                ? `Усі борги vs ОВДП (${activeGoalStrategy.label})`
+                : 'Залишок іпотеки vs Портфель ОВДП'}
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Перетин ліній показує момент, коли капітал ОВДП повністю закриває борг
+              {activeGoalStrategy
+                ? `Активна стратегія для цілі «${goalComparison?.goalName}» — клікніть будь-який рядок таблиці вище, щоб змінити криву`
+                : 'Перетин ліній показує момент, коли капітал ОВДП повністю закриває борг'}
             </p>
           </div>
 
@@ -790,7 +1410,7 @@ export function SimulatorPage({ store, displayCurrency }: SimulatorPageProps) {
         <div className="h-[320px] w-full sm:h-[360px]">
           <ResponsiveContainer width="100%" height="100%">
             <LineChart
-              data={sim.series}
+              data={chartSeries}
               margin={{ top: 18, right: 16, left: 4, bottom: 8 }}
             >
               <CartesianGrid
@@ -817,14 +1437,30 @@ export function SimulatorPage({ store, displayCurrency }: SimulatorPageProps) {
                 content={<SimulatorChartTooltip chartCurrency={chartCurrency} />}
               />
 
-              {crossing && (
+              {goalComparison && (
                 <ReferenceLine
-                  x={crossing.date}
+                  x={goalComparison.targetMonthDueDate}
+                  stroke="#6366f1"
+                  strokeDasharray="4 4"
+                  strokeWidth={1.5}
+                  label={{
+                    value: `Ціль ${formatMonthYear(goalComparison.targetMonthDueDate)}`,
+                    position: 'insideBottomRight',
+                    fill: '#6366f1',
+                    fontSize: 11,
+                    fontWeight: 600,
+                  }}
+                />
+              )}
+
+              {chartCrossingDate && (
+                <ReferenceLine
+                  x={chartCrossingDate}
                   stroke="#10b981"
                   strokeDasharray="4 4"
                   strokeWidth={1.5}
                   label={{
-                    value: `Перетин ${formatMonthYear(crossing.date)}`,
+                    value: `Свобода ${formatMonthYear(chartCrossingDate)}`,
                     position: 'insideTopLeft',
                     fill: '#10b981',
                     fontSize: 11,
@@ -851,12 +1487,8 @@ export function SimulatorPage({ store, displayCurrency }: SimulatorPageProps) {
 
               <Line
                 type="monotone"
-                dataKey={
-                  chartCurrency === 'UAH'
-                    ? 'remainingBalanceUah'
-                    : 'remainingBalanceUsd'
-                }
-                name="Залишок іпотеки"
+                dataKey={chartDebtKey}
+                name={activeGoalStrategy ? 'Усі борги' : 'Залишок іпотеки'}
                 stroke="#f43f5e"
                 strokeWidth={2.5}
                 dot={false}
@@ -879,18 +1511,111 @@ export function SimulatorPage({ store, displayCurrency }: SimulatorPageProps) {
         <div className="mt-3 flex flex-wrap items-center gap-4 text-xs text-slate-500 dark:text-slate-400">
           <span className="inline-flex items-center gap-1.5">
             <span className="h-2.5 w-2.5 rounded-full bg-rose-500" />
-            Залишок іпотеки
+            {activeGoalStrategy ? 'Усі борги (іпотека + ціль)' : 'Залишок іпотеки'}
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="h-2.5 w-2.5 rounded-full bg-emerald-500" />
             Портфель ОВДП
           </span>
+          {goalComparison && (
+            <span className="inline-flex items-center gap-1.5">
+              <span className="h-0.5 w-4 border-t-2 border-dashed border-indigo-500" />
+              Дата цілі ({formatMonthYear(goalComparison.targetMonthDueDate)})
+            </span>
+          )}
           <span className="inline-flex items-center gap-1.5">
             <span className="h-0.5 w-4 border-t-2 border-dashed border-amber-500" />
             Підвищення ставки ({stepUpLabel})
           </span>
         </div>
       </section>
+
+      {/* Monthly Cash-Flow Load Stacked Bar Chart (36-48 months) */}
+      {plannedGoal.enabled && activeGoalStrategy && activeCashFlowData.length > 0 && (
+        <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900 sm:p-5">
+          <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                Щомісячне навантаження на бюджет ({activeCashFlowData.length} міс.)
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                єОселя + Автокредит + Відкладання / Кредит на ціль ({activeGoalStrategy.label})
+              </p>
+            </div>
+            {peakCashFlowPoint && (
+              <span className="inline-flex items-center gap-1.5 self-start rounded-xl bg-amber-500/12 px-3 py-1.5 text-xs font-semibold text-amber-800 dark:text-amber-300 tabular-nums sm:self-auto">
+                Пік: {formatMoney(peakCashFlowPoint.totalOutflowUah, 'UAH', 0)}/міс (
+                {peakCashFlowPoint.monthLabel})
+              </span>
+            )}
+          </div>
+
+          <div className="h-[280px] w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart
+                data={activeCashFlowData}
+                margin={{ top: 10, right: 12, left: 4, bottom: 4 }}
+              >
+                <CartesianGrid
+                  strokeDasharray="3 3"
+                  stroke="currentColor"
+                  className="text-slate-200 dark:text-slate-800"
+                />
+                <XAxis
+                  dataKey="monthLabel"
+                  minTickGap={24}
+                  tick={{ fontSize: 11, fill: '#94a3b8' }}
+                  axisLine={false}
+                  tickLine={false}
+                />
+                <YAxis
+                  tickFormatter={(v: number) => formatCompactMoney(v, 'UAH')}
+                  width={72}
+                  tick={{ fontSize: 11, fill: '#94a3b8' }}
+                  axisLine={false}
+                  tickLine={false}
+                />
+                <Tooltip
+                  formatter={(value, name) => [
+                    formatMoney(Number(value ?? 0), 'UAH', 0),
+                    String(name),
+                  ]}
+                  contentStyle={{
+                    backgroundColor: 'rgba(15, 23, 42, 0.94)',
+                    border: '1px solid rgba(51, 65, 85, 0.8)',
+                    borderRadius: '12px',
+                    color: '#f8fafc',
+                    fontSize: '12px',
+                  }}
+                />
+                <Legend wrapperStyle={{ fontSize: '12px' }} />
+                <Bar
+                  dataKey="mortgagePaymentUah"
+                  stackId="cf"
+                  name="єОселя"
+                  fill="#f43f5e"
+                  isAnimationActive={false}
+                />
+                <Bar
+                  dataKey="autoLoanPaymentUah"
+                  stackId="cf"
+                  name={autoLoanSummary?.loan.name ?? 'Автокредит'}
+                  fill="#f59e0b"
+                  isAnimationActive={false}
+                />
+                <Bar
+                  dataKey="goalOutflowUah"
+                  stackId="cf"
+                  name="Ціль (відкладання / кредит)"
+                  fill="#6366f1"
+                  radius={[4, 4, 0, 0]}
+                  isAnimationActive={false}
+                />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </section>
+      )}
 
       {/* Collapsible Sensitivity Matrices */}
       <div className="space-y-4">
