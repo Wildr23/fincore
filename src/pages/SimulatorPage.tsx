@@ -1407,7 +1407,7 @@ export function SimulatorPage({ store, displayCurrency }: SimulatorPageProps) {
           </div>
         </div>
 
-        <div className="h-[320px] w-full sm:h-[360px]">
+        <div className="h-[320px] w-full min-w-0 max-w-full sm:h-[360px]">
           <ResponsiveContainer width="100%" height="100%">
             <LineChart
               data={chartSeries}
@@ -1532,7 +1532,7 @@ export function SimulatorPage({ store, displayCurrency }: SimulatorPageProps) {
 
       {/* Monthly Cash-Flow Load Stacked Bar Chart (36-48 months) */}
       {plannedGoal.enabled && activeGoalStrategy && activeCashFlowData.length > 0 && (
-        <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900 sm:p-5">
+        <section className="min-w-0 max-w-full rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900 sm:p-5">
           <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
             <div>
               <h2 className="text-base font-semibold text-slate-900 dark:text-white">
@@ -1550,7 +1550,7 @@ export function SimulatorPage({ store, displayCurrency }: SimulatorPageProps) {
             )}
           </div>
 
-          <div className="h-[280px] w-full">
+          <div className="h-[280px] w-full min-w-0 max-w-full">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart
                 data={activeCashFlowData}

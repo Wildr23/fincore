@@ -64,6 +64,16 @@ function PhysicalAssetModal({
   const [estimatedValue, setEstimatedValue] = useState(
     initialAsset ? String(initialAsset.estimatedValue) : '',
   );
+  const [historicalCurrency, setHistoricalCurrency] = useState<CurrencyCode>(
+    initialAsset?.historicalCurrency ??
+      initialAsset?.valuationCurrency ??
+      'USD',
+  );
+  const [historicalPrice, setHistoricalPrice] = useState(
+    initialAsset?.historicalPrice !== undefined
+      ? String(initialAsset.historicalPrice)
+      : '',
+  );
   const [areaSqm, setAreaSqm] = useState(
     initialAsset?.areaSqm !== undefined ? String(initialAsset.areaSqm) : '',
   );
@@ -88,6 +98,9 @@ function PhysicalAssetModal({
 
     const cleanName = name.trim();
     const parsedVal = Number(estimatedValue.replace(',', '.'));
+    const parsedHistoricalPrice = historicalPrice.trim()
+      ? Number(historicalPrice.replace(',', '.'))
+      : undefined;
     const parsedArea = areaSqm.trim()
       ? Number(areaSqm.replace(',', '.'))
       : undefined;
@@ -101,6 +114,13 @@ function PhysicalAssetModal({
     }
     if (!Number.isFinite(parsedVal) || parsedVal <= 0) {
       setError('Вкажіть оціночну вартість більше 0.');
+      return;
+    }
+    if (
+      parsedHistoricalPrice !== undefined &&
+      (!Number.isFinite(parsedHistoricalPrice) || parsedHistoricalPrice <= 0)
+    ) {
+      setError('Ціна купівлі має бути числом більше 0.');
       return;
     }
     if (
@@ -123,6 +143,9 @@ function PhysicalAssetModal({
         category,
         valuationCurrency,
         estimatedValue: parsedVal,
+        historicalPrice: parsedHistoricalPrice,
+        historicalCurrency:
+          parsedHistoricalPrice !== undefined ? historicalCurrency : undefined,
         areaSqm: parsedArea,
         annualChangePct: parsedChange,
         linkedLoanId: linkedLoanId || undefined,
@@ -226,6 +249,40 @@ function PhysicalAssetModal({
                 value={estimatedValue}
                 onChange={(e) => setEstimatedValue(e.target.value)}
                 required
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white tabular-nums"
+              />
+            </label>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <label className="block">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                Валюта купівлі
+              </span>
+              <select
+                value={historicalCurrency}
+                onChange={(e) =>
+                  setHistoricalCurrency(e.target.value as CurrencyCode)
+                }
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+              >
+                <option value="USD">USD ($)</option>
+                <option value="UAH">UAH (₴)</option>
+                <option value="EUR">EUR (€)</option>
+              </select>
+            </label>
+
+            <label className="block">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                Ціна купівлі (опційно)
+              </span>
+              <input
+                type="number"
+                step="any"
+                min="0"
+                placeholder="За замовч. = оцінці"
+                value={historicalPrice}
+                onChange={(e) => setHistoricalPrice(e.target.value)}
                 className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white tabular-nums"
               />
             </label>
@@ -863,11 +920,11 @@ export function PortfolioPage({ store, displayCurrency }: PortfolioPageProps) {
     displayCurrency === 'UAH' ? uah : usd;
 
   return (
-    <div className="space-y-5">
+    <div className="min-w-0 max-w-full space-y-5">
       {/* Top Toolbar: Segmented Control + Add Operation Button */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div
-          className="inline-flex rounded-xl border border-slate-200 bg-white p-1 shadow-xs dark:border-slate-800 dark:bg-slate-900"
+          className="inline-flex max-w-full overflow-x-auto rounded-xl border border-slate-200 bg-white p-1 shadow-xs dark:border-slate-800 dark:bg-slate-900"
           role="tablist"
         >
           <button
@@ -1180,7 +1237,7 @@ export function PortfolioPage({ store, displayCurrency }: PortfolioPageProps) {
                 return (
                   <article
                     key={asset.id}
-                    className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900"
+                    className="min-w-0 max-w-full rounded-2xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900"
                   >
                     <div className="flex items-start justify-between gap-3">
                       <div className="flex items-start gap-3">
@@ -1240,9 +1297,9 @@ export function PortfolioPage({ store, displayCurrency }: PortfolioPageProps) {
                     </div>
 
                     <div className="mt-4 grid grid-cols-3 gap-2.5 rounded-xl bg-slate-50/80 p-3 text-xs dark:bg-slate-800/50">
-                      <div>
+                      <div className="min-w-0">
                         <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                          Оцінка
+                          Оціночна вартість
                         </div>
                         <div className="mt-0.5 font-bold text-slate-900 dark:text-white tabular-nums">
                           {formatMoney(item.valueUsd, 'USD', 0)}
@@ -1252,7 +1309,7 @@ export function PortfolioPage({ store, displayCurrency }: PortfolioPageProps) {
                         </div>
                       </div>
 
-                      <div>
+                      <div className="min-w-0">
                         <div className="text-[11px] text-slate-500 dark:text-slate-400">
                           Залишок боргу
                         </div>
@@ -1266,7 +1323,7 @@ export function PortfolioPage({ store, displayCurrency }: PortfolioPageProps) {
                         </div>
                       </div>
 
-                      <div>
+                      <div className="min-w-0">
                         <div className="text-[11px] text-slate-500 dark:text-slate-400">
                           Власний капітал
                         </div>
@@ -1285,6 +1342,37 @@ export function PortfolioPage({ store, displayCurrency }: PortfolioPageProps) {
                         </div>
                       </div>
                     </div>
+
+                    {item.hasHistoricalPrice && (
+                      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/50 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-800/30">
+                        <div className="min-w-0 text-slate-600 dark:text-slate-300 tabular-nums">
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                            Ціна купівлі:{' '}
+                          </span>
+                          <span className="font-semibold text-slate-800 dark:text-slate-100">
+                            {formatMoney(item.historicalValueUsd, 'USD', 0)}
+                          </span>
+                          <span className="ml-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                            ({formatMoney(item.historicalValueUah, 'UAH', 0)})
+                          </span>
+                        </div>
+                        <div
+                          className={`min-w-0 font-semibold tabular-nums ${
+                            item.capitalGainUah >= 0
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-rose-600 dark:text-rose-400'
+                          }`}
+                        >
+                          <span>
+                            Δ {formatMoney(item.capitalGainUsd, 'USD', 0, true)}
+                          </span>
+                          <span className="ml-1.5 text-[11px] font-medium opacity-85">
+                            ({formatMoney(item.capitalGainUah, 'UAH', 0, true)},{' '}
+                            {formatPercent(item.capitalGainPct, 1, true)})
+                          </span>
+                        </div>
+                      </div>
+                    )}
 
                     <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
                       <div

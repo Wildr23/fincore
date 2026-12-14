@@ -39,6 +39,8 @@
     margin: 0;
     padding: 0;
     min-height: 100%;
+    max-width: 100%;
+    overflow-x: clip;
     font-family: var(--font-sans);
     background-color: var(--surface-bg);
     color: var(--text-primary);
@@ -49,6 +51,14 @@
   #root {
     min-height: 100svh;
     width: 100%;
+    max-width: 100%;
+    overflow-x: clip;
+  }
+
+  .recharts-responsive-container,
+  .recharts-wrapper {
+    min-width: 0;
+    max-width: 100%;
   }
 
   button:not(:disabled) {

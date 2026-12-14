@@ -680,6 +680,12 @@ export interface PhysicalAssetValuation {
   asset: PhysicalAsset;
   valueUah: number;
   valueUsd: number;
+  historicalValueUah: number;
+  historicalValueUsd: number;
+  hasHistoricalPrice: boolean;
+  capitalGainUah: number;
+  capitalGainUsd: number;
+  capitalGainPct: number;
   linkedLoanName: string | null;
   linkedDebtUah: number;
   linkedDebtUsd: number;
@@ -692,10 +698,41 @@ export interface PhysicalAssetsSummary {
   items: PhysicalAssetValuation[];
   totalValueUah: number;
   totalValueUsd: number;
+  totalHistoricalValueUah: number;
+  totalHistoricalValueUsd: number;
+  totalCapitalGainUah: number;
+  totalCapitalGainUsd: number;
   totalLinkedDebtUah: number;
   totalLinkedDebtUsd: number;
   totalEquityUah: number;
   totalEquityUsd: number;
+}
+
+function convertCurrencyToUahUsd(
+  amount: number,
+  currency: CurrencyCode,
+  usdRate: Decimal,
+  eurRate: Decimal,
+  hasUsd: boolean,
+): { uah: Decimal; usd: Decimal } {
+  const raw = new Decimal(Math.max(0, amount));
+  if (currency === 'USD') {
+    return {
+      usd: raw,
+      uah: hasUsd ? raw.mul(usdRate) : ZERO,
+    };
+  }
+  if (currency === 'EUR') {
+    const uah = raw.mul(eurRate);
+    return {
+      uah,
+      usd: hasUsd ? uah.div(usdRate) : ZERO,
+    };
+  }
+  return {
+    uah: raw,
+    usd: hasUsd ? raw.div(usdRate) : ZERO,
+  };
 }
 
 export function calcPhysicalAssetsSummary(
@@ -714,26 +751,42 @@ export function calcPhysicalAssetsSummary(
 
   let totalValueUah = ZERO;
   let totalValueUsd = ZERO;
+  let totalHistoricalValueUah = ZERO;
+  let totalHistoricalValueUsd = ZERO;
   let totalLinkedDebtUah = ZERO;
   let totalLinkedDebtUsd = ZERO;
   let totalEquityUah = ZERO;
   let totalEquityUsd = ZERO;
 
   const items: PhysicalAssetValuation[] = assets.map((asset) => {
-    const rawVal = new Decimal(Math.max(0, asset.estimatedValue));
-    let valUah: Decimal;
-    let valUsd: Decimal;
+    const { uah: valUah, usd: valUsd } = convertCurrencyToUahUsd(
+      asset.estimatedValue,
+      asset.valuationCurrency,
+      usdRate,
+      eurRate,
+      hasUsd,
+    );
 
-    if (asset.valuationCurrency === 'USD') {
-      valUsd = rawVal;
-      valUah = hasUsd ? rawVal.mul(usdRate) : ZERO;
-    } else if (asset.valuationCurrency === 'EUR') {
-      valUah = rawVal.mul(eurRate);
-      valUsd = hasUsd ? valUah.div(usdRate) : ZERO;
-    } else {
-      valUah = rawVal;
-      valUsd = hasUsd ? rawVal.div(usdRate) : ZERO;
-    }
+    const hasHistoricalPrice =
+      asset.historicalPrice !== undefined &&
+      Number.isFinite(asset.historicalPrice) &&
+      asset.historicalPrice > 0;
+
+    const { uah: histUah, usd: histUsd } = hasHistoricalPrice
+      ? convertCurrencyToUahUsd(
+          asset.historicalPrice!,
+          asset.historicalCurrency ?? asset.valuationCurrency,
+          usdRate,
+          eurRate,
+          hasUsd,
+        )
+      : { uah: valUah, usd: valUsd };
+
+    const capitalGainUah = valUah.minus(histUah);
+    const capitalGainUsd = valUsd.minus(histUsd);
+    const capitalGainPct = histUah.gt(ZERO)
+      ? capitalGainUah.div(histUah).mul(HUNDRED)
+      : ZERO;
 
     const linked = asset.linkedLoanId
       ? debtByLoanId.get(asset.linkedLoanId)
@@ -752,6 +805,8 @@ export function calcPhysicalAssetsSummary(
 
     totalValueUah = totalValueUah.plus(valUah);
     totalValueUsd = totalValueUsd.plus(valUsd);
+    totalHistoricalValueUah = totalHistoricalValueUah.plus(histUah);
+    totalHistoricalValueUsd = totalHistoricalValueUsd.plus(histUsd);
     totalLinkedDebtUah = totalLinkedDebtUah.plus(debtUah);
     totalLinkedDebtUsd = totalLinkedDebtUsd.plus(debtUsd);
     totalEquityUah = totalEquityUah.plus(eqUah);
@@ -761,6 +816,12 @@ export function calcPhysicalAssetsSummary(
       asset,
       valueUah: valUah.toNumber(),
       valueUsd: valUsd.toNumber(),
+      historicalValueUah: histUah.toNumber(),
+      historicalValueUsd: histUsd.toNumber(),
+      hasHistoricalPrice,
+      capitalGainUah: capitalGainUah.toNumber(),
+      capitalGainUsd: capitalGainUsd.toNumber(),
+      capitalGainPct: capitalGainPct.toNumber(),
       linkedLoanName: linked?.loanName ?? null,
       linkedDebtUah: debtUah.toNumber(),
       linkedDebtUsd: debtUsd.toNumber(),
@@ -770,10 +831,17 @@ export function calcPhysicalAssetsSummary(
     };
   });
 
+  const totalCapitalGainUah = totalValueUah.minus(totalHistoricalValueUah);
+  const totalCapitalGainUsd = totalValueUsd.minus(totalHistoricalValueUsd);
+
   return {
     items,
     totalValueUah: totalValueUah.toNumber(),
     totalValueUsd: totalValueUsd.toNumber(),
+    totalHistoricalValueUah: totalHistoricalValueUah.toNumber(),
+    totalHistoricalValueUsd: totalHistoricalValueUsd.toNumber(),
+    totalCapitalGainUah: totalCapitalGainUah.toNumber(),
+    totalCapitalGainUsd: totalCapitalGainUsd.toNumber(),
     totalLinkedDebtUah: totalLinkedDebtUah.toNumber(),
     totalLinkedDebtUsd: totalLinkedDebtUsd.toNumber(),
     totalEquityUah: totalEquityUah.toNumber(),

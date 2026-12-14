@@ -50,6 +50,8 @@ export interface PhysicalAsset {
   category: PhysicalAssetCategory;
   valuationCurrency: CurrencyCode;
   estimatedValue: number;
+  historicalPrice?: number;
+  historicalCurrency?: CurrencyCode;
   areaSqm?: number;
   annualChangePct?: number; // e.g., -8 for vehicle depreciation
   linkedLoanId?: string;

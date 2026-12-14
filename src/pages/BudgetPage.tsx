@@ -542,7 +542,7 @@ export function BudgetPage({
   };
 
   return (
-    <div className="space-y-5 pb-20 lg:pb-8">
+    <div className="min-w-0 max-w-full space-y-5 pb-20 lg:pb-8">
       {/* Top Controls Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
@@ -727,7 +727,7 @@ export function BudgetPage({
 
       {/* Monthly Trend Chart */}
       {chartData.length > 0 && (
-        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
+        <div className="min-w-0 max-w-full rounded-2xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
           <div className="mb-3 flex items-center justify-between">
             <div>
               <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
@@ -739,7 +739,7 @@ export function BudgetPage({
               </p>
             </div>
           </div>
-          <div className="h-64 w-full">
+          <div className="h-64 w-full min-w-0 max-w-full">
             <ResponsiveContainer width="100%" height="100%">
               <ComposedChart
                 data={chartData}

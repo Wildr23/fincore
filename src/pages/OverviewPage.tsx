@@ -529,9 +529,9 @@ export function OverviewPage({ store, displayCurrency }: OverviewPageProps) {
       </section>
 
       {/* Two-column section: 60-day Upcoming Events & Net Worth History */}
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+      <div className="grid min-w-0 max-w-full grid-cols-1 gap-5 lg:grid-cols-12">
         {/* 60-day Upcoming Events */}
-        <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs lg:col-span-5 dark:border-slate-800 dark:bg-slate-900">
+        <section className="min-w-0 max-w-full rounded-2xl border border-slate-200 bg-white p-5 shadow-xs lg:col-span-5 dark:border-slate-800 dark:bg-slate-900">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <CalendarClock className="h-5 w-5 text-amber-500" />
@@ -651,7 +651,7 @@ export function OverviewPage({ store, displayCurrency }: OverviewPageProps) {
         </section>
 
         {/* Net Worth Snapshots Chart */}
-        <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs lg:col-span-7 dark:border-slate-800 dark:bg-slate-900">
+        <section className="min-w-0 max-w-full rounded-2xl border border-slate-200 bg-white p-5 shadow-xs lg:col-span-7 dark:border-slate-800 dark:bg-slate-900">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-base font-semibold text-slate-900 dark:text-white">
@@ -688,7 +688,7 @@ export function OverviewPage({ store, displayCurrency }: OverviewPageProps) {
               </p>
             </div>
           ) : (
-            <div className="mt-4 h-[290px] w-full">
+            <div className="mt-4 h-[290px] w-full min-w-0 max-w-full">
               <ResponsiveContainer width="100%" height="100%">
                 <AreaChart
                   data={chartData}

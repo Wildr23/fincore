@@ -5,9 +5,13 @@
 - **Task 6**: Financial Math Fixes, Dual Mortgage Coverage & USD Breakeven (`$/m²`) — verified.
 - **Task 7**: Physical Assets, Multi-Currency Loans & 4-Strategy What-If Goal Simulator — verified.
 - **Task 8: Browser PDF Importers (UKRSIBBANK & ICU Trade) + Monthly Cash-Flow («Бюджет»)** — verified (`vitest`: 33/33, `npm run build`: 0).
+- **Mobile Polish & Property Cost-Basis Update**: `overflow-x-clip` + `min-w-0 max-w-full` across layout/charts; `PhysicalAsset` historical price/currency & capital gain (`Δ` in `$`/`₴`) — verified (`vitest`: 33/33, `npm run build`: 0).
 
 ## Key Files & Exports
-- `src/types/finance.ts`: `BankTransaction`, `BankTransactionCategory`, `BankTransactionSource`, `BankCategoryRule`, `AppSettings` (w/ `icuInvestmentLimitUah`, `icuLimitUpdatedAt`, `bankCategoryRules`), `SimulatorPrefs` (w/ `monthlyContributionUah`), `FinCoreData` (w/ optional `bankTransactions`), `PhysicalAsset`, `Loan`, `PlannedGoalPrefs`.
+- `src/types/finance.ts`: `BankTransaction`, `BankTransactionCategory`, `BankTransactionSource`, `BankCategoryRule`, `AppSettings`, `SimulatorPrefs`, `FinCoreData`, `PhysicalAsset` (w/ `historicalPrice?`, `historicalCurrency?`), `Loan`, `PlannedGoalPrefs`.
+- `src/utils/portfolioCalc.ts`: `calcPhysicalAssetsSummary` (`PhysicalAssetValuation` w/ `historicalValueUah/Usd`, `hasHistoricalPrice`, `capitalGainUah/Usd/Pct`; `PhysicalAssetsSummary` w/ totals).
+- `src/index.css` & `src/components/Layout.tsx`: `overflow-x: clip`, `min-w-0 max-w-full` mobile overflow protection for viewport, main column, header, nav, and Recharts wrappers.
+- `src/pages/PortfolioPage.tsx`: «Майно» tab & modal with `Оціночна вартість`, optional `Ціна купівлі` (`historicalPrice`/`historicalCurrency`), and capital gain/loss (`Δ` in `$` and `₴`).
 - `src/db/database.ts`: `FinCoreDB` (Dexie v3 w/ `bankTransactions` & `physicalAssets` stores), `mergeAppSettings`, `exportToJson`, `importFromJson` (defaults `physicalAssets: []`, `bankTransactions: []`).
 - `src/utils/pdfExtractor.ts`: `ensurePdfWorker` (`pdfjs-dist` worker `?url`), `extractPdfPagesText` (client-side PDF text extraction).
 - `src/utils/ukrsibPdfParser.ts`: `parseUkrsibPdf`, `parseUkrsibText`, `categorizeBankTransaction`, `buildBankTransactionId`, `parseUaNumber`, `dmyToIsoDate`.

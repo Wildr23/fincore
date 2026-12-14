@@ -277,7 +277,7 @@ export function Layout({
   const SyncIcon = syncPill.icon;
 
   return (
-    <div className="flex min-h-svh w-full bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-50">
+    <div className="flex min-h-svh w-full max-w-full overflow-x-clip bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-50">
       {/* Desktop Left Sidebar (>= 768px) */}
       <aside className="hidden md:flex md:w-60 md:shrink-0 md:flex-col md:border-r md:border-slate-200 md:bg-white dark:md:border-slate-800 dark:md:bg-slate-900/90">
         <div className="flex h-16 items-center gap-2.5 border-b border-slate-200 px-5 dark:border-slate-800">
@@ -329,16 +329,16 @@ export function Layout({
       </aside>
 
       {/* Main Column */}
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="flex min-w-0 max-w-full flex-1 flex-col overflow-x-clip">
         {/* Top Header */}
-        <header className="sticky top-0 z-30 border-b border-slate-200/80 bg-white/90 backdrop-blur-md dark:border-slate-800/80 dark:bg-slate-900/90">
-          <div className="mx-auto flex min-h-[60px] max-w-6xl items-center justify-between gap-2 px-3 py-2 sm:px-6">
+        <header className="sticky top-0 z-30 max-w-full border-b border-slate-200/80 bg-white/90 backdrop-blur-md dark:border-slate-800/80 dark:bg-slate-900/90">
+          <div className="mx-auto flex min-h-[60px] w-full max-w-6xl min-w-0 items-center justify-between gap-1.5 px-3 py-2 sm:gap-2 sm:px-6">
             {/* Mobile Brand / Active Page Title */}
-            <div className="flex items-center gap-2 md:hidden">
-              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-600 text-xs font-bold text-white">
+            <div className="flex min-w-0 items-center gap-2 md:hidden">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-600 text-xs font-bold text-white">
                 FC
               </div>
-              <span className="text-sm font-semibold tracking-tight text-slate-900 dark:text-white">
+              <span className="truncate text-sm font-semibold tracking-tight text-slate-900 dark:text-white">
                 {NAV_ITEMS.find((n) => n.id === activeTab)?.label ?? 'FinCore'}
               </span>
             </div>
@@ -351,7 +351,7 @@ export function Layout({
             </div>
 
             {/* Right Controls */}
-            <div className="flex items-center gap-1.5 sm:gap-2">
+            <div className="flex shrink-0 items-center gap-1 sm:gap-2">
               {/* Live USD/EUR Rate Pill */}
               <button
                 type="button"
@@ -462,7 +462,7 @@ export function Layout({
         </header>
 
         {/* Main Content Area */}
-        <main className="mx-auto w-full max-w-6xl flex-1 px-3 pb-24 pt-4 sm:px-6 md:pb-8 md:pt-6">
+        <main className="mx-auto w-full min-w-0 max-w-6xl flex-1 overflow-x-clip px-3 pb-24 pt-4 sm:px-6 md:pb-8 md:pt-6">
           {children}
         </main>
       </div>
@@ -470,9 +470,9 @@ export function Layout({
       {/* Mobile Bottom Navigation Bar (< 768px, 6 tabs, >=44px touch targets) */}
       <nav
         aria-label="Мобільна навігація"
-        className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 backdrop-blur-md md:hidden dark:border-slate-800 dark:bg-slate-900/95"
+        className="fixed inset-x-0 bottom-0 z-30 max-w-full overflow-x-clip border-t border-slate-200 bg-white/95 backdrop-blur-md md:hidden dark:border-slate-800 dark:bg-slate-900/95"
       >
-        <div className="grid grid-cols-6">
+        <div className="grid w-full grid-cols-6">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const isActive = activeTab === item.id;
@@ -481,7 +481,7 @@ export function Layout({
                 key={item.id}
                 type="button"
                 onClick={() => onSelectTab(item.id)}
-                className={`flex min-h-[56px] min-w-[44px] flex-col items-center justify-center gap-1 px-1 py-1.5 text-[11px] font-medium transition ${
+                className={`flex min-h-[56px] min-w-0 flex-col items-center justify-center gap-1 px-1 py-1.5 text-[11px] font-medium transition ${
                   isActive
                     ? 'text-emerald-600 dark:text-emerald-400'
                     : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
