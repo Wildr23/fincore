@@ -9,8 +9,10 @@ import {
   AUTO_SYNC_DEBOUNCE_MS,
   DRIVE_FILE_NAME,
   DRIVE_FOLDER_NAME,
+  GIS_SESSION_STORAGE_KEY,
   GoogleDriveSyncService,
   type PersistedSyncMeta,
+  type SessionStorageAdapter,
   type SyncStorageAdapter,
 } from '../googleDriveSync';
 import {
@@ -106,6 +108,19 @@ function createMemoryMarketCache(): {
     },
     getFx: () => fxCache,
     getStocks: () => stockCache,
+  };
+}
+
+function createMemorySessionStorage(): SessionStorageAdapter {
+  const store = new Map<string, string>();
+  return {
+    getItem: (key) => store.get(key) ?? null,
+    setItem: (key, value) => {
+      store.set(key, value);
+    },
+    removeItem: (key) => {
+      store.delete(key);
+    },
   };
 }
 
@@ -452,6 +467,303 @@ describe('GoogleDriveSyncService', () => {
     expect(patchCount).toBe(1);
     expect(service.getSnapshot().status).toBe('synced');
     service.dispose();
+  });
+
+  it('persists GIS session in localStorage, restores on reload with background sync, and clears on signOut or 401', async () => {
+    const nowMs = Date.parse('2026-12-14T12:00:00.000Z');
+    const sessionStorage = createMemorySessionStorage();
+    const remoteData = makeBackup('remote-after-reload');
+    const mem = createMemorySyncStorage({
+      localData: makeBackup('local-before-reload'),
+      syncMeta: {
+        folderId: 'folder-1',
+        fileId: 'file-1',
+        lastSyncedModifiedTime: '2026-12-14T10:00:00.000Z',
+        lastSyncedAt: '2026-12-14T10:00:01.000Z',
+        hasPendingLocalChanges: false,
+        localUpdatedAt: null,
+        lastError: null,
+      },
+    });
+
+    vi.stubGlobal('window', {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      google: {
+        accounts: {
+          oauth2: {
+            initTokenClient: (config: {
+              callback: (resp: { access_token?: string; expires_in?: number }) => void;
+            }) => ({
+              requestAccessToken: () => {
+                config.callback({ access_token: 'gis-token-1', expires_in: 3600 });
+              },
+            }),
+            revoke: vi.fn(),
+          },
+        },
+      },
+    });
+
+    let pullCalls = 0;
+    const fetchFn: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes('/drive/v3/about?fields=')) {
+        return jsonRes({ user: { emailAddress: 'user@example.com' } });
+      }
+      if (url.includes('/drive/v3/files/file-1?fields=')) {
+        pullCalls += 1;
+        return jsonRes({
+          id: 'file-1',
+          name: DRIVE_FILE_NAME,
+          modifiedTime: '2026-12-14T12:05:00.000Z',
+          trashed: false,
+        });
+      }
+      if (url.includes('/drive/v3/files/file-1?alt=media')) {
+        return jsonRes(remoteData);
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    const service1 = new GoogleDriveSyncService({
+      storage: mem.adapter,
+      sessionStorage,
+      fetchFn,
+      nowFn: () => nowMs,
+      isOnlineFn: () => true,
+      loadGisFn: async () => {},
+    });
+
+    await service1.signIn();
+    // Allow background userHint fetch to finish
+    await new Promise((r) => setTimeout(r, 0));
+
+    const savedRaw = sessionStorage.getItem(GIS_SESSION_STORAGE_KEY);
+    expect(savedRaw).not.toBeNull();
+    const saved = JSON.parse(savedRaw!) as {
+      accessToken: string;
+      expiresAt: number;
+      userHint: string | null;
+    };
+    expect(saved.accessToken).toBe('gis-token-1');
+    expect(saved.expiresAt).toBe(nowMs + (3600 - 60) * 1000);
+    expect(saved.userHint).toBe('user@example.com');
+    service1.dispose();
+
+    // Simulate page reload before expiry
+    const service2 = new GoogleDriveSyncService({
+      storage: mem.adapter,
+      sessionStorage,
+      fetchFn,
+      nowFn: () => nowMs + 60_000,
+      isOnlineFn: () => true,
+      loadGisFn: async () => {},
+    });
+
+    const initSnap = await service2.init();
+    expect(initSnap.isSignedIn).toBe(true);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(pullCalls).toBe(1);
+    expect(mem.getLocal().fxTransactions[0].id).toBe('fx-remote-after-reload');
+
+    // Explicit signOut clears fincore_gis_session
+    await service2.signOut();
+    expect(sessionStorage.getItem(GIS_SESSION_STORAGE_KEY)).toBeNull();
+    service2.dispose();
+
+    // 401 clears fincore_gis_session
+    const service3 = new GoogleDriveSyncService({
+      storage: mem.adapter,
+      sessionStorage,
+      fetchFn: async () => new Response('Unauthorized', { status: 401 }),
+      nowFn: () => nowMs,
+      isOnlineFn: () => true,
+    });
+    service3.setAccessToken('bad-token', 3600, 'user@example.com');
+    expect(sessionStorage.getItem(GIS_SESSION_STORAGE_KEY)).not.toBeNull();
+    await service3.syncNow();
+    expect(sessionStorage.getItem(GIS_SESSION_STORAGE_KEY)).toBeNull();
+    service3.dispose();
+  });
+
+  it('attempts silent refresh with login_hint when token expired and falls back to popup on user click', async () => {
+    const nowMs = Date.parse('2026-12-14T14:00:00.000Z');
+    const sessionStorage = createMemorySessionStorage();
+    sessionStorage.setItem(
+      GIS_SESSION_STORAGE_KEY,
+      JSON.stringify({
+        accessToken: 'expired-token',
+        expiresAt: nowMs - 1000,
+        userHint: 'owner@example.com',
+      }),
+    );
+
+    const requestedConfigs: Array<{ prompt?: string; login_hint?: string }> = [];
+    let failSilent = true;
+
+    vi.stubGlobal('window', {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      google: {
+        accounts: {
+          oauth2: {
+            initTokenClient: (config: {
+              callback: (resp: {
+                access_token?: string;
+                expires_in?: number;
+                error?: string;
+              }) => void;
+            }) => ({
+              requestAccessToken: (override?: { prompt?: string; login_hint?: string }) => {
+                requestedConfigs.push(override ?? {});
+                if (override?.prompt === '' && failSilent) {
+                  config.callback({ error: 'interaction_required' });
+                  return;
+                }
+                config.callback({ access_token: 'refreshed-token', expires_in: 3600 });
+              },
+            }),
+          },
+        },
+      },
+    });
+
+    const mem = createMemorySyncStorage();
+    const service = new GoogleDriveSyncService({
+      storage: mem.adapter,
+      sessionStorage,
+      fetchFn: async () => jsonRes({ user: { emailAddress: 'owner@example.com' } }),
+      nowFn: () => nowMs,
+      isOnlineFn: () => true,
+      loadGisFn: async () => {},
+    });
+
+    // Init attempts silent refresh in background and fails quietly
+    await service.init();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(requestedConfigs[0]).toEqual({ prompt: '', login_hint: 'owner@example.com' });
+    expect(service.getSnapshot().isSignedIn).toBe(false);
+
+    // User clicks signIn -> tries silent refresh first, then falls back to interactive popup
+    const token = await service.signIn({ prompt: 'select_account' });
+    expect(token).toBe('refreshed-token');
+    expect(requestedConfigs[1]).toEqual({ prompt: '', login_hint: 'owner@example.com' });
+    expect(requestedConfigs[2]).toEqual({
+      prompt: 'select_account',
+      login_hint: 'owner@example.com',
+    });
+    expect(service.getSnapshot().isSignedIn).toBe(true);
+
+    // Next reload with silent refresh succeeding
+    failSilent = false;
+    requestedConfigs.length = 0;
+    sessionStorage.setItem(
+      GIS_SESSION_STORAGE_KEY,
+      JSON.stringify({
+        accessToken: 'expired-token-2',
+        expiresAt: nowMs - 500,
+        userHint: 'owner@example.com',
+      }),
+    );
+
+    const service2 = new GoogleDriveSyncService({
+      storage: mem.adapter,
+      sessionStorage,
+      fetchFn: async (input) => {
+        const url = String(input);
+        if (url.includes('/drive/v3/files?q=')) {
+          return jsonRes({ files: [] });
+        }
+        if (url.includes('/drive/v3/files?fields=id')) {
+          return jsonRes({ id: 'folder-1' });
+        }
+        if (url.includes('uploadType=multipart')) {
+          return jsonRes({
+            id: 'file-1',
+            name: DRIVE_FILE_NAME,
+            modifiedTime: '2026-12-14T14:00:01.000Z',
+          });
+        }
+        return jsonRes({ user: { emailAddress: 'owner@example.com' } });
+      },
+      nowFn: () => nowMs,
+      isOnlineFn: () => true,
+      loadGisFn: async () => {},
+    });
+
+    await service2.init();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(requestedConfigs[0]).toEqual({ prompt: '', login_hint: 'owner@example.com' });
+    expect(service2.getSnapshot().isSignedIn).toBe(true);
+    service.dispose();
+    service2.dispose();
+  });
+
+  it('marks pending changes and pushes directly to Drive via pushToDrive after JSON import', async () => {
+    const importedData = makeBackup('imported-json');
+    const mem = createMemorySyncStorage({
+      localData: importedData,
+      syncMeta: {
+        folderId: 'folder-1',
+        fileId: 'file-1',
+        lastSyncedModifiedTime: '2026-12-14T09:00:00.000Z',
+        lastSyncedAt: '2026-12-14T09:00:01.000Z',
+        hasPendingLocalChanges: false,
+        localUpdatedAt: null,
+        lastError: null,
+      },
+    });
+
+    let patchedBody = '';
+    const fetchFn: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes('/drive/v3/files/file-1?fields=')) {
+        return jsonRes({
+          id: 'file-1',
+          name: DRIVE_FILE_NAME,
+          modifiedTime: '2026-12-14T10:00:00.000Z',
+          trashed: false,
+        });
+      }
+      if (url.includes('/upload/drive/v3/files/file-1?uploadType=media') && init?.method === 'PATCH') {
+        patchedBody = String(init.body ?? '');
+        return jsonRes({
+          id: 'file-1',
+          name: DRIVE_FILE_NAME,
+          modifiedTime: '2026-12-14T15:00:00.000Z',
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    // Signed out: markLocalChange(false) keeps status pending
+    const signedOutService = new GoogleDriveSyncService({
+      storage: mem.adapter,
+      sessionStorage: createMemorySessionStorage(),
+      fetchFn,
+      isOnlineFn: () => true,
+    });
+    const pendingSnap = await signedOutService.markLocalChange(false);
+    expect(pendingSnap.hasPendingLocalChanges).toBe(true);
+    expect(pendingSnap.status).toBe('pending');
+    signedOutService.dispose();
+
+    // Signed in: pushToDrive uploads imported data immediately without false conflict
+    const signedInService = new GoogleDriveSyncService({
+      storage: mem.adapter,
+      sessionStorage: createMemorySessionStorage(),
+      fetchFn,
+      nowFn: () => Date.parse('2026-12-14T15:00:01.000Z'),
+      isOnlineFn: () => true,
+    });
+    signedInService.setAccessToken('valid-token', 3600);
+    await signedInService.markLocalChange(false);
+    const pushedSnap = await signedInService.pushToDrive();
+    expect(pushedSnap.status).toBe('synced');
+    expect(pushedSnap.hasPendingLocalChanges).toBe(false);
+    expect(JSON.parse(patchedBody).fxTransactions[0].id).toBe('fx-imported-json');
+    signedInService.dispose();
   });
 });
 

@@ -678,13 +678,14 @@ export function useFinanceStore(): FinanceStore {
     [data.settings, mutateAndSync],
   );
 
-  const importBackup = useCallback(
-    (backup: FinCoreData) =>
-      mutateAndSync(async () => {
-        await importFromJson(backup);
-      }),
-    [mutateAndSync],
-  );
+  const importBackup = useCallback(async (backup: FinCoreData): Promise<void> => {
+    await importFromJson(backup);
+    await googleDriveSync.refreshConfiguration();
+    await googleDriveSync.markLocalChange(false);
+    if (googleDriveSync.getSnapshot().isSignedIn) {
+      await googleDriveSync.pushToDrive();
+    }
+  }, []);
 
   const exportBackup = useCallback(() => exportToJson(), []);
 

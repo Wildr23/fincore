@@ -6,6 +6,7 @@
 - **Task 3: App Shell, Overview, Portfolio & Settings** — verified (`tsc --noEmit`: 0, `oxlint`: 0, `vitest`: 19/19).
 - **Task 4: OVDP & Loans Screens** — verified (`tsc --noEmit`: 0, `oxlint`: 0, `vitest`: 19/19).
 - **Task 5: Interactive Mortgage Simulator, PWA Config & Build** — verified (`vitest`: 19/19, `oxlint`: 0, `npm run build`: 0, PWA `sw.js` + `manifest.webmanifest` generated).
+- **Fix: OAuth Session Persistence & JSON Import Auto-Sync** — verified (`tsc --noEmit`: 0, `vitest`: 22/22).
 
 ## Key Files & Exports
 - `vite.config.ts`, `index.html`, `public/pwa-icon.svg`: Tailwind v4 + `vite-plugin-pwa` («Капітал» standalone manifest, SVG icon, Workbox precache).
@@ -13,8 +14,8 @@
 - `src/types/finance.ts`: Domain types (`CurrencyCode`, `FxSource`, `FxRates`, `FxTransaction`, `StockTransaction`, `OvdpIssue`, `OvdpPurchase`, `OvdpPayoutOverride`, `Loan`, `LoanPayment`, `NetWorthSnapshot`, `AppSettings`, `FinCoreData`, `DEFAULT_APP_SETTINGS`).
 - `src/db/database.ts`: `FinCoreDB`, `db`, `META_KEYS`, `getMetaValue`, `setMetaValue`, `getAppSettings`, `saveAppSettings`, `exportToJson`, `importFromJson`.
 - `src/utils/portfolioCalc.ts`, `src/utils/loanCalc.ts`, `src/utils/mortgageSimulator.ts`: `calcCashSummary`, `calcStockHoldings`, `calcOvdpPortfolio`, `calcLoanSummary`, `getTodayIsoDate`, `simulateMortgage`.
-- `src/services/googleDriveSync.ts` & `src/services/marketData.ts`: Drive sync (`googleDriveSync`) + NBU/Monobank FX & stock quotes.
-- `src/hooks/useFinanceStore.ts`: `useFinanceStore` (`FinanceStore`, `NetWorthSummary`, auto-sync mutations).
+- `src/services/googleDriveSync.ts` & `src/services/marketData.ts`: Drive sync (`googleDriveSync`, `GIS_SESSION_STORAGE_KEY`, `GisSession`, `pushToDrive`, silent refresh & `fincore_gis_session` persistence) + NBU/Monobank FX & stock quotes.
+- `src/hooks/useFinanceStore.ts`: `useFinanceStore` (`FinanceStore`, `NetWorthSummary`, auto-sync mutations, `importBackup` w/ pending mark + `pushToDrive`).
 - `src/components/Layout.tsx` & `src/components/SettingsModal.tsx`: App shell (`Layout`, `NavTabId`) and settings/backup modal.
 - `src/pages/OverviewPage.tsx`, `PortfolioPage.tsx`, `OvdpPage.tsx`, `LoansPage.tsx`: Core dashboard, portfolio, OVDP, and loans tabs.
 - `src/pages/SimulatorPage.tsx`: `SimulatorPage` (interactive controls, auto-loan redirect toggle w/ savings badge, KPI strip, Recharts dual-line `₴`/`$` chart w/ Crossing & `2036-10` step-up lines, collapsible sensitivity matrices).

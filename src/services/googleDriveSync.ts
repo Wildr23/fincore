@@ -11,6 +11,7 @@ import {
 import type { AppSettings, FinCoreData } from '../types/finance';
 
 export const GIS_SCRIPT_URL = 'https://accounts.google.com/gsi/client';
+export const GIS_SESSION_STORAGE_KEY = 'fincore_gis_session';
 export const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 export const DRIVE_FOLDER_NAME = 'FinCore';
 export const DRIVE_FILE_NAME = 'fincore_data.json';
@@ -18,8 +19,20 @@ export const AUTO_SYNC_DEBOUNCE_MS = 2000;
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_BASE = 'https://www.googleapis.com/upload/drive/v3';
-const TOKEN_EXPIRY_SAFETY_MS = 60_000;
+const TOKEN_EXPIRY_SAFETY_SEC = 60;
 const FOLDER_MIME_TYPE = 'application/vnd.google-apps.folder';
+
+export interface GisSession {
+  accessToken: string;
+  expiresAt: number;
+  userHint: string | null;
+}
+
+export interface SessionStorageAdapter {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
 
 export type SyncStatus =
   | 'synced'
@@ -74,6 +87,7 @@ export interface SyncStorageAdapter {
 
 export interface GoogleDriveSyncOptions {
   storage?: SyncStorageAdapter;
+  sessionStorage?: SessionStorageAdapter | null;
   fetchFn?: typeof globalThis.fetch;
   nowFn?: () => number;
   isOnlineFn?: () => boolean;
@@ -86,10 +100,15 @@ interface GoogleOAuth2TokenResponse {
   expires_in?: number;
   error?: string;
   error_description?: string;
+  email?: string;
 }
 
 interface GoogleTokenClient {
-  requestAccessToken(overrideConfig?: { prompt?: string }): void;
+  requestAccessToken(overrideConfig?: {
+    prompt?: string;
+    login_hint?: string;
+    hint?: string;
+  }): void;
 }
 
 interface GoogleOAuth2Namespace {
@@ -232,12 +251,24 @@ function defaultIsOnline(): boolean {
   return navigator.onLine;
 }
 
+function getDefaultSessionStorage(): SessionStorageAdapter | null {
+  if (typeof window === 'undefined' || !('localStorage' in window)) {
+    return null;
+  }
+  try {
+    return window.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
 function escapeDriveQueryValue(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 }
 
 export class GoogleDriveSyncService {
   private readonly storage: SyncStorageAdapter;
+  private readonly sessionStorage: SessionStorageAdapter | null;
   private readonly fetchFn: typeof globalThis.fetch;
   private readonly nowFn: () => number;
   private readonly isOnlineFn: () => boolean;
@@ -246,6 +277,7 @@ export class GoogleDriveSyncService {
 
   private accessToken: string | null = null;
   private tokenExpiresAt: number | null = null;
+  private userHint: string | null = null;
   private needsReauth = false;
   private isConfigured = false;
   private meta: PersistedSyncMeta = { ...DEFAULT_PERSISTED_META };
@@ -261,6 +293,10 @@ export class GoogleDriveSyncService {
 
   constructor(options: GoogleDriveSyncOptions = {}) {
     this.storage = options.storage ?? createDexieSyncStorage();
+    this.sessionStorage =
+      options.sessionStorage !== undefined
+        ? options.sessionStorage
+        : getDefaultSessionStorage();
     this.fetchFn = options.fetchFn ?? ((...args) => globalThis.fetch(...args));
     this.nowFn = options.nowFn ?? (() => Date.now());
     this.isOnlineFn = options.isOnlineFn ?? defaultIsOnline;
@@ -298,8 +334,38 @@ export class GoogleDriveSyncService {
       };
       this.isConfigured = resolveGoogleClientId(settings).length > 0;
       this.attachNetworkListeners();
+
+      let shouldBackgroundSync = false;
+      let shouldSilentRefresh = false;
+
+      if (!this.accessToken) {
+        const savedSession = this.readPersistedSession();
+        if (savedSession) {
+          this.userHint = savedSession.userHint;
+          if (this.nowFn() < savedSession.expiresAt) {
+            this.accessToken = savedSession.accessToken;
+            this.tokenExpiresAt = savedSession.expiresAt;
+            this.needsReauth = false;
+            shouldBackgroundSync = this.isOnlineFn();
+          } else {
+            this.accessToken = null;
+            this.tokenExpiresAt = null;
+            if (savedSession.userHint && this.isConfigured && this.isOnlineFn()) {
+              shouldSilentRefresh = true;
+            }
+          }
+        }
+      }
+
       this.initialized = true;
       this.updateSnapshot(this.computeIdleStatus());
+
+      if (shouldBackgroundSync) {
+        void this.syncNow();
+      } else if (shouldSilentRefresh) {
+        void this.attemptSilentRefreshAndSync();
+      }
+
       return this.snapshot;
     })();
 
@@ -327,16 +393,26 @@ export class GoogleDriveSyncService {
     }
   }
 
-  setAccessToken(token: string | null, expiresInSec = 3600): void {
+  setAccessToken(token: string | null, expiresInSec = 3600, userHint?: string | null): void {
     if (!token) {
       this.accessToken = null;
       this.tokenExpiresAt = null;
+      this.clearPersistedSession();
       this.updateSnapshot(this.computeIdleStatus());
       return;
     }
+    const expiresAt = this.nowFn() + (expiresInSec - TOKEN_EXPIRY_SAFETY_SEC) * 1000;
     this.accessToken = token;
-    this.tokenExpiresAt = this.nowFn() + expiresInSec * 1000;
+    this.tokenExpiresAt = expiresAt;
+    if (userHint !== undefined) {
+      this.userHint = userHint;
+    }
     this.needsReauth = false;
+    this.writePersistedSession({
+      accessToken: token,
+      expiresAt,
+      userHint: this.userHint,
+    });
     this.updateSnapshot(this.computeIdleStatus());
   }
 
@@ -352,6 +428,7 @@ export class GoogleDriveSyncService {
   async signIn(options?: {
     prompt?: '' | 'consent' | 'select_account';
     clientId?: string;
+    loginHint?: string;
   }): Promise<string> {
     await this.init();
     const settings = await this.storage.getSettings();
@@ -366,44 +443,27 @@ export class GoogleDriveSyncService {
       throw new Error(msg);
     }
 
-    await this.loadGisFn();
+    const hint = options?.loginHint?.trim() || this.userHint;
+    let token: string;
 
-    const oauth2 = (window as unknown as WindowWithGoogle).google?.accounts?.oauth2;
-    if (!oauth2) {
-      throw new Error('Google OAuth2 client is unavailable.');
-    }
-
-    const token = await new Promise<string>((resolve, reject) => {
-      const client = oauth2.initTokenClient({
-        client_id: clientId,
-        scope: DRIVE_SCOPE,
-        callback: (response) => {
-          if (response.error || !response.access_token) {
-            const errMsg =
-              response.error_description ||
-              response.error ||
-              'Google authorization failed.';
-            reject(new DriveAuthError(errMsg, 401));
-            return;
-          }
-          const expiresInSec = Number(response.expires_in ?? 3600);
-          this.accessToken = response.access_token;
-          this.tokenExpiresAt = this.nowFn() + expiresInSec * 1000;
-          this.needsReauth = false;
-          resolve(response.access_token);
-        },
-        error_callback: (err) => {
-          reject(
-            new DriveAuthError(
-              err.message || err.type || 'Google authorization popup closed.',
-              401,
-            ),
-          );
-        },
+    if (hint && !this.getValidAccessToken() && options?.prompt !== 'consent') {
+      try {
+        token = await this.requestGisToken(clientId, {
+          prompt: '',
+          login_hint: hint,
+        });
+      } catch {
+        token = await this.requestGisToken(clientId, {
+          prompt: options?.prompt || 'select_account',
+          login_hint: hint,
+        });
+      }
+    } else {
+      token = await this.requestGisToken(clientId, {
+        prompt: options?.prompt ?? '',
+        ...(hint ? { login_hint: hint } : {}),
       });
-
-      client.requestAccessToken({ prompt: options?.prompt ?? '' });
-    });
+    }
 
     await this.persistMeta({ lastError: null });
     this.updateSnapshot(this.computeIdleStatus());
@@ -423,7 +483,9 @@ export class GoogleDriveSyncService {
     const token = this.accessToken;
     this.accessToken = null;
     this.tokenExpiresAt = null;
+    this.userHint = null;
     this.needsReauth = false;
+    this.clearPersistedSession();
 
     if (token && typeof window !== 'undefined') {
       const oauth2 = (window as unknown as WindowWithGoogle).google?.accounts?.oauth2;
@@ -590,8 +652,14 @@ export class GoogleDriveSyncService {
     }
   }
 
-  async forcePush(): Promise<SyncSnapshot> {
+  async pushToDrive(): Promise<SyncSnapshot> {
     await this.init();
+
+    if (this.debounceTimer !== null) {
+      globalThis.clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+
     if (!this.isOnlineFn()) {
       this.updateSnapshot('offline');
       return this.snapshot;
@@ -626,6 +694,10 @@ export class GoogleDriveSyncService {
     } catch (err) {
       return this.handleSyncError(err);
     }
+  }
+
+  async forcePush(): Promise<SyncSnapshot> {
+    return this.pushToDrive();
   }
 
   private async performSync(): Promise<SyncSnapshot> {
@@ -765,6 +837,7 @@ export class GoogleDriveSyncService {
     if (err instanceof DriveAuthError) {
       this.accessToken = null;
       this.tokenExpiresAt = null;
+      this.clearPersistedSession();
       this.needsReauth = true;
       await this.persistMeta({ lastError: message });
       this.updateSnapshot(this.meta.hasPendingLocalChanges ? 'pending' : 'auth_required');
@@ -812,6 +885,7 @@ export class GoogleDriveSyncService {
     });
 
     if (response.status === 401) {
+      this.clearPersistedSession();
       throw new DriveAuthError('Google Drive token expired (401).', 401);
     }
 
@@ -978,11 +1052,185 @@ export class GoogleDriveSyncService {
     return (await res.json()) as DriveFileMetadata;
   }
 
+  private async requestGisToken(
+    clientId: string,
+    requestConfig: { prompt: string; login_hint?: string },
+  ): Promise<string> {
+    await this.loadGisFn();
+
+    const oauth2 = (window as unknown as WindowWithGoogle).google?.accounts?.oauth2;
+    if (!oauth2) {
+      throw new Error('Google OAuth2 client is unavailable.');
+    }
+
+    const { token, expiresAt, email } = await new Promise<{
+      token: string;
+      expiresAt: number;
+      email: string | null;
+    }>((resolve, reject) => {
+      const client = oauth2.initTokenClient({
+        client_id: clientId,
+        scope: DRIVE_SCOPE,
+        callback: (response) => {
+          if (response.error || !response.access_token) {
+            const errMsg =
+              response.error_description ||
+              response.error ||
+              'Google authorization failed.';
+            reject(new DriveAuthError(errMsg, 401));
+            return;
+          }
+          const expiresInSec = Number(response.expires_in ?? 3600);
+          const computedExpiresAt =
+            this.nowFn() + (expiresInSec - TOKEN_EXPIRY_SAFETY_SEC) * 1000;
+          resolve({
+            token: response.access_token,
+            expiresAt: computedExpiresAt,
+            email: response.email?.trim() || null,
+          });
+        },
+        error_callback: (err) => {
+          reject(
+            new DriveAuthError(
+              err.message || err.type || 'Google authorization popup closed.',
+              401,
+            ),
+          );
+        },
+      });
+
+      client.requestAccessToken(requestConfig);
+    });
+
+    this.accessToken = token;
+    this.tokenExpiresAt = expiresAt;
+    if (email) {
+      this.userHint = email;
+    }
+    this.needsReauth = false;
+    this.writePersistedSession({
+      accessToken: token,
+      expiresAt,
+      userHint: this.userHint,
+    });
+
+    if (!this.userHint) {
+      void this.fetchAndPersistUserHint(token, expiresAt);
+    }
+
+    return token;
+  }
+
+  private async attemptSilentRefreshAndSync(): Promise<void> {
+    if (!this.userHint || !this.isOnlineFn()) {
+      return;
+    }
+    const settings = await this.storage.getSettings();
+    const clientId = resolveGoogleClientId(settings);
+    if (!clientId) {
+      return;
+    }
+    try {
+      await this.requestGisToken(clientId, {
+        prompt: '',
+        login_hint: this.userHint,
+      });
+      await this.persistMeta({ lastError: null });
+      this.updateSnapshot(this.computeIdleStatus());
+      await this.syncNow();
+    } catch {
+      this.needsReauth = true;
+      this.updateSnapshot(this.computeIdleStatus());
+    }
+  }
+
+  private async fetchAndPersistUserHint(token: string, expiresAt: number): Promise<void> {
+    try {
+      const res = await this.fetchFn(
+        `${DRIVE_API_BASE}/about?fields=${encodeURIComponent('user(emailAddress)')}`,
+        {
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        },
+      );
+      if (!res.ok) {
+        return;
+      }
+      const json = (await res.json()) as { user?: { emailAddress?: string } };
+      const email = json.user?.emailAddress?.trim();
+      if (email && this.accessToken === token) {
+        this.userHint = email;
+        this.writePersistedSession({
+          accessToken: token,
+          expiresAt,
+          userHint: email,
+        });
+      }
+    } catch {
+      // Non-fatal: userHint is optional
+    }
+  }
+
+  private readPersistedSession(): GisSession | null {
+    if (!this.sessionStorage) {
+      return null;
+    }
+    try {
+      const raw = this.sessionStorage.getItem(GIS_SESSION_STORAGE_KEY);
+      if (!raw) {
+        return null;
+      }
+      const parsed = JSON.parse(raw) as Partial<GisSession>;
+      if (
+        typeof parsed.accessToken !== 'string' ||
+        !parsed.accessToken ||
+        typeof parsed.expiresAt !== 'number' ||
+        !Number.isFinite(parsed.expiresAt)
+      ) {
+        return null;
+      }
+      const userHint =
+        typeof parsed.userHint === 'string' && parsed.userHint.trim().length > 0
+          ? parsed.userHint.trim()
+          : null;
+      return {
+        accessToken: parsed.accessToken,
+        expiresAt: parsed.expiresAt,
+        userHint,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private writePersistedSession(session: GisSession): void {
+    if (!this.sessionStorage) {
+      return;
+    }
+    try {
+      this.sessionStorage.setItem(GIS_SESSION_STORAGE_KEY, JSON.stringify(session));
+    } catch {
+      // Ignore storage quota or private mode errors
+    }
+  }
+
+  private clearPersistedSession(): void {
+    if (!this.sessionStorage) {
+      return;
+    }
+    try {
+      this.sessionStorage.removeItem(GIS_SESSION_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
   private getValidAccessToken(): string | null {
     if (!this.accessToken || this.tokenExpiresAt === null) {
       return null;
     }
-    if (this.nowFn() >= this.tokenExpiresAt - TOKEN_EXPIRY_SAFETY_MS) {
+    if (this.nowFn() >= this.tokenExpiresAt) {
       this.accessToken = null;
       this.tokenExpiresAt = null;
       this.needsReauth = true;
@@ -1019,7 +1267,7 @@ export class GoogleDriveSyncService {
     const isSignedIn =
       this.accessToken !== null &&
       this.tokenExpiresAt !== null &&
-      this.nowFn() < this.tokenExpiresAt - TOKEN_EXPIRY_SAFETY_MS;
+      this.nowFn() < this.tokenExpiresAt;
 
     return {
       status,
