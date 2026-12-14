@@ -14,6 +14,7 @@ import {
   type OvdpPayoutOverride,
   type OvdpPurchase,
   type PhysicalAsset,
+  type PreImportSnapshot,
   type StockTransaction,
 } from '../types/finance';
 
@@ -23,6 +24,7 @@ export const META_KEYS = {
   CACHED_FX_RATES: 'cachedFxRates',
   CACHED_STOCK_PRICES: 'cachedStockPrices',
   LAST_IMPORTED_AT: 'lastImportedAt',
+  LAST_PRE_IMPORT_SNAPSHOT: 'lastPreImportSnapshot',
 } as const;
 
 export class FinCoreDB extends Dexie {
@@ -228,6 +230,7 @@ export function mergeAppSettings(saved?: Partial<AppSettings>): AppSettings {
   return {
     ...DEFAULT_APP_SETTINGS,
     ...(saved ?? {}),
+    sinkingFunds: Array.isArray(saved?.sinkingFunds) ? saved.sinkingFunds : [],
     simulatorPrefs: {
       annualDevaluationPct:
         saved?.simulatorPrefs?.annualDevaluationPct ??
@@ -366,11 +369,56 @@ function assertValidBackup(data: FinCoreData): void {
   }
 }
 
+export interface ImportFromJsonOptions {
+  skipUndoSnapshot?: boolean;
+  undoReason?: string;
+}
+
+export async function savePreImportSnapshot(
+  reason: string,
+  database: FinCoreDB = db,
+): Promise<PreImportSnapshot> {
+  const data = await exportToJson(database);
+  const snapshot: PreImportSnapshot = {
+    timestamp: new Date().toISOString(),
+    reason,
+    data,
+  };
+  await setMetaValue(META_KEYS.LAST_PRE_IMPORT_SNAPSHOT, snapshot, database);
+  return snapshot;
+}
+
+export async function getPreImportSnapshot(
+  database: FinCoreDB = db,
+): Promise<PreImportSnapshot | undefined> {
+  return getMetaValue<PreImportSnapshot>(
+    META_KEYS.LAST_PRE_IMPORT_SNAPSHOT,
+    database,
+  );
+}
+
+export async function restorePreImportSnapshot(
+  database: FinCoreDB = db,
+): Promise<PreImportSnapshot | null> {
+  const snapshot = await getPreImportSnapshot(database);
+  if (!snapshot) {
+    return null;
+  }
+  await importFromJson(snapshot.data, database, { skipUndoSnapshot: true });
+  await database.meta.delete(META_KEYS.LAST_PRE_IMPORT_SNAPSHOT);
+  return snapshot;
+}
+
 export async function importFromJson(
   data: FinCoreData,
   database: FinCoreDB = db,
+  options?: ImportFromJsonOptions,
 ): Promise<void> {
   assertValidBackup(data);
+
+  if (!options?.skipUndoSnapshot) {
+    await savePreImportSnapshot(options?.undoReason ?? 'Імпорт JSON', database);
+  }
 
   const now = new Date().toISOString();
   const mergedSettings = mergeAppSettings(data.settings);

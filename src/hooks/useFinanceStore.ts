@@ -15,9 +15,11 @@ import {
   importFromJson,
   mergeAppSettings,
   META_KEYS,
+  restorePreImportSnapshot,
   sanitizeDatabaseLoanPayments,
   sanitizeUsdLoanPayments,
   saveAppSettings,
+  savePreImportSnapshot,
 } from '../db/database';
 import {
   googleDriveSync,
@@ -52,8 +54,13 @@ import {
   type OvdpPayoutOverride,
   type OvdpPurchase,
   type PhysicalAsset,
+  type PreImportSnapshot,
   type StockTransaction,
 } from '../types/finance';
+import {
+  filterNewBankTransactions,
+  findDuplicateBankTransactions,
+} from '../utils/ukrsibPdfParser';
 import { calcLoanSummary, getTodayIsoDate, type LoanSummary } from '../utils/loanCalc';
 import {
   simulateMortgage,
@@ -115,6 +122,12 @@ export interface NetWorthSummary {
   netWorthUsd: number;
 }
 
+export interface RecentImportNotice {
+  timestamp: string;
+  reason: string;
+  summary: string;
+}
+
 export interface FinanceStore {
   isLoading: boolean;
   fxTransactions: FxTransaction[];
@@ -130,6 +143,8 @@ export interface FinanceStore {
   settings: AppSettings;
   cachedFxRates: CachedFxRatesStore;
   cachedStockPrices: CachedStockPricesMap;
+  lastPreImportSnapshot: PreImportSnapshot | null;
+  recentImportNotice: RecentImportNotice | null;
 
   activeRates: FxRates;
   cashSummary: CashSummary;
@@ -176,6 +191,11 @@ export interface FinanceStore {
   deleteOvdpPayoutOverride: (key: OvdpPayoutKey) => Promise<void>;
   saveBankTransaction: (tx: BankTransaction) => Promise<void>;
   bulkSaveBankTransactions: (txs: BankTransaction[]) => Promise<void>;
+  importBankTransactions: (
+    txs: BankTransaction[],
+    reason?: string,
+  ) => Promise<{ insertedCount: number; duplicateCount: number }>;
+  deduplicateBankTransactions: () => Promise<number>;
   deleteBankTransaction: (id: string) => Promise<void>;
   saveLoan: (loan: Loan) => Promise<void>;
   deleteLoan: (id: string) => Promise<void>;
@@ -194,6 +214,10 @@ export interface FinanceStore {
   updateSettings: (patch: Partial<AppSettings>) => Promise<AppSettings>;
   importBackup: (data: FinCoreData) => Promise<void>;
   exportBackup: () => Promise<FinCoreData>;
+  saveUndoSnapshot: (reason: string) => Promise<PreImportSnapshot>;
+  undoLastImport: () => Promise<boolean>;
+  notifyImportCompleted: (reason: string, summary: string) => void;
+  dismissRecentImportNotice: () => void;
 }
 
 interface RawDbSnapshot {
@@ -210,6 +234,7 @@ interface RawDbSnapshot {
   settings: AppSettings;
   cachedFxRates: CachedFxRatesStore;
   cachedStockPrices: CachedStockPricesMap;
+  lastPreImportSnapshot: PreImportSnapshot | null;
 }
 
 const EMPTY_RAW_SNAPSHOT: RawDbSnapshot = {
@@ -226,6 +251,7 @@ const EMPTY_RAW_SNAPSHOT: RawDbSnapshot = {
   settings: DEFAULT_APP_SETTINGS,
   cachedFxRates: {},
   cachedStockPrices: {},
+  lastPreImportSnapshot: null,
 };
 
 const DEFAULT_MORTGAGE_SIM_INPUT: Omit<
@@ -255,6 +281,7 @@ export function useFinanceStore(): FinanceStore {
       savedSettings,
       cachedFx,
       rawStockPrices,
+      lastPreImportSnapshot,
     ] = await Promise.all([
       db.fxTransactions.orderBy('date').toArray(),
       db.stockTransactions.orderBy('date').toArray(),
@@ -271,6 +298,7 @@ export function useFinanceStore(): FinanceStore {
       getMetaValue<Record<string, StockQuoteEntry | number>>(
         META_KEYS.CACHED_STOCK_PRICES,
       ),
+      getMetaValue<PreImportSnapshot>(META_KEYS.LAST_PRE_IMPORT_SNAPSHOT),
     ]);
 
     const { payments: sanitizedLoanPayments } = sanitizeUsdLoanPayments(
@@ -292,6 +320,7 @@ export function useFinanceStore(): FinanceStore {
       settings: mergeAppSettings(savedSettings),
       cachedFxRates: cachedFx ?? {},
       cachedStockPrices: normalizeCachedStockPrices(rawStockPrices),
+      lastPreImportSnapshot: lastPreImportSnapshot ?? null,
     };
   }, []);
 
@@ -312,6 +341,8 @@ export function useFinanceStore(): FinanceStore {
   const [isRefreshingFx, setIsRefreshingFx] = useState(false);
   const [isRefreshingQuotes, setIsRefreshingQuotes] = useState(false);
   const [marketDataError, setMarketDataError] = useState<string | null>(null);
+  const [recentImportNotice, setRecentImportNotice] =
+    useState<RecentImportNotice | null>(null);
 
   const activeRates = useMemo(
     () => resolveEffectiveFxRates(data.settings, data.cachedFxRates),
@@ -706,6 +737,48 @@ export function useFinanceStore(): FinanceStore {
     [mutateAndSync],
   );
 
+  const importBankTransactions = useCallback(
+    async (
+      txs: BankTransaction[],
+      reason = 'Імпорт PDF (Укрсиб)',
+    ): Promise<{ insertedCount: number; duplicateCount: number }> => {
+      const existing = await db.bankTransactions.toArray();
+      const { newTransactions, duplicateCount } = filterNewBankTransactions(
+        existing,
+        txs,
+      );
+      if (newTransactions.length === 0) {
+        return { insertedCount: 0, duplicateCount };
+      }
+      const snap = await savePreImportSnapshot(reason);
+      await mutateAndSync(async () => {
+        await db.bankTransactions.bulkPut(newTransactions);
+      });
+      setRecentImportNotice({
+        timestamp: snap.timestamp,
+        reason,
+        summary: `Додано ${newTransactions.length} банківських операцій`,
+      });
+      return {
+        insertedCount: newTransactions.length,
+        duplicateCount,
+      };
+    },
+    [mutateAndSync],
+  );
+
+  const deduplicateBankTransactions = useCallback(async (): Promise<number> => {
+    const existing = await db.bankTransactions.toArray();
+    const { duplicateIds } = findDuplicateBankTransactions(existing);
+    if (duplicateIds.length === 0) {
+      return 0;
+    }
+    await mutateAndSync(async () => {
+      await db.bankTransactions.bulkDelete(duplicateIds);
+    });
+    return duplicateIds.length;
+  }, [mutateAndSync]);
+
   const deleteBankTransaction = useCallback(
     (id: string) =>
       mutateAndSync(async () => {
@@ -833,15 +906,51 @@ export function useFinanceStore(): FinanceStore {
   );
 
   const importBackup = useCallback(async (backup: FinCoreData): Promise<void> => {
-    await importFromJson(backup);
+    await importFromJson(backup, db, { undoReason: 'Імпорт JSON' });
     await googleDriveSync.refreshConfiguration();
     await googleDriveSync.markLocalChange(false);
     if (googleDriveSync.getSnapshot().isSignedIn) {
       await googleDriveSync.pushToDrive();
     }
+    setRecentImportNotice({
+      timestamp: new Date().toISOString(),
+      reason: 'Імпорт JSON',
+      summary: 'Резервну копію JSON відновлено',
+    });
   }, []);
 
   const exportBackup = useCallback(() => exportToJson(), []);
+
+  const saveUndoSnapshot = useCallback(
+    (reason: string): Promise<PreImportSnapshot> => savePreImportSnapshot(reason),
+    [],
+  );
+
+  const undoLastImport = useCallback(async (): Promise<boolean> => {
+    const restored = await restorePreImportSnapshot();
+    if (!restored) {
+      return false;
+    }
+    setRecentImportNotice(null);
+    await googleDriveSync.refreshConfiguration();
+    await googleDriveSync.markLocalChange(false);
+    if (googleDriveSync.getSnapshot().isSignedIn) {
+      await googleDriveSync.pushToDrive();
+    }
+    return true;
+  }, []);
+
+  const notifyImportCompleted = useCallback((reason: string, summary: string) => {
+    setRecentImportNotice({
+      timestamp: new Date().toISOString(),
+      reason,
+      summary,
+    });
+  }, []);
+
+  const dismissRecentImportNotice = useCallback(() => {
+    setRecentImportNotice(null);
+  }, []);
 
   return {
     isLoading,
@@ -858,6 +967,8 @@ export function useFinanceStore(): FinanceStore {
     settings: data.settings,
     cachedFxRates: data.cachedFxRates,
     cachedStockPrices: data.cachedStockPrices,
+    lastPreImportSnapshot: data.lastPreImportSnapshot,
+    recentImportNotice,
 
     activeRates,
     cashSummary,
@@ -902,6 +1013,8 @@ export function useFinanceStore(): FinanceStore {
     deleteOvdpPayoutOverride,
     saveBankTransaction,
     bulkSaveBankTransactions,
+    importBankTransactions,
+    deduplicateBankTransactions,
     deleteBankTransaction,
     saveLoan,
     deleteLoan,
@@ -916,5 +1029,9 @@ export function useFinanceStore(): FinanceStore {
     updateSettings,
     importBackup,
     exportBackup,
+    saveUndoSnapshot,
+    undoLastImport,
+    notifyImportCompleted,
+    dismissRecentImportNotice,
   };
 }

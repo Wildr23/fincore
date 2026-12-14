@@ -1,3 +1,4 @@
+import { CheckCircle2, RotateCcw, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { HelpModal } from './components/HelpModal';
 import { Layout, type NavTabId } from './components/Layout';
@@ -33,6 +34,27 @@ export function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>(getInitialTheme);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
+  const [isUndoingImport, setIsUndoingImport] = useState(false);
+
+  const formatUndoTime = (iso: string): string => {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) {
+      return '--:--';
+    }
+    return d.toLocaleTimeString('uk-UA', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  };
+
+  const handleBannerUndo = async () => {
+    setIsUndoingImport(true);
+    try {
+      await store.undoLastImport();
+    } finally {
+      setIsUndoingImport(false);
+    }
+  };
 
   useEffect(() => {
     const root = document.documentElement;
@@ -81,6 +103,41 @@ export function App() {
         </div>
       ) : (
         <>
+          {store.recentImportNotice && store.lastPreImportSnapshot && (
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-900 shadow-xs dark:text-emerald-200">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                <span>
+                  <strong>{store.recentImportNotice.reason}:</strong>{' '}
+                  {store.recentImportNotice.summary}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isUndoingImport}
+                  onClick={() => void handleBannerUndo()}
+                  className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1 text-xs font-semibold text-amber-800 transition hover:bg-amber-500/25 disabled:opacity-50 dark:text-amber-200"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>
+                    {isUndoingImport
+                      ? 'Відкат…'
+                      : `Відкотити останній імпорт (${formatUndoTime(store.lastPreImportSnapshot.timestamp)})`}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={store.dismissRecentImportNotice}
+                  aria-label="Сховати повідомлення"
+                  className="flex h-7 w-7 items-center justify-center rounded-lg text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+          )}
+
           {activeTab === 'overview' && (
             <OverviewPage store={store} displayCurrency={displayCurrency} />
           )}

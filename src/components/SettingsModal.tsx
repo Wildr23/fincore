@@ -6,6 +6,7 @@ import {
   Download,
   LogIn,
   LogOut,
+  RotateCcw,
   Upload,
   X,
 } from 'lucide-react';
@@ -51,6 +52,8 @@ export function SettingsModal({ store, onClose }: SettingsModalProps) {
     forcePushGoogle,
     exportBackup,
     importBackup,
+    lastPreImportSnapshot,
+    undoLastImport,
   } = store;
 
   const [googleClientId, setGoogleClientId] = useState(settings.googleClientId);
@@ -74,6 +77,36 @@ export function SettingsModal({ store, onClose }: SettingsModalProps) {
     data: FinCoreData;
   } | null>(null);
   const [importing, setImporting] = useState(false);
+  const [undoing, setUndoing] = useState(false);
+
+  const formatUndoTime = (iso: string): string => {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) {
+      return '--:--';
+    }
+    return d.toLocaleTimeString('uk-UA', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  };
+
+  const handleUndoLastImport = async () => {
+    setUndoing(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const ok = await undoLastImport();
+      if (ok) {
+        setStatusMsg('Останній імпорт відкочено. Дані відновлено.');
+      } else {
+        setErrorMsg('Знімок для відкату не знайдено.');
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Помилка відкату імпорту');
+    } finally {
+      setUndoing(false);
+    }
+  };
 
   const handleSaveSettings = async () => {
     setSavingSettings(true);
@@ -483,6 +516,23 @@ export function SettingsModal({ store, onClose }: SettingsModalProps) {
                 <Download className="h-4 w-4 text-sky-600 dark:text-sky-400" />
                 <span>Експорт JSON</span>
               </button>
+
+              {lastPreImportSnapshot && (
+                <button
+                  type="button"
+                  disabled={undoing || importing}
+                  onClick={() => void handleUndoLastImport()}
+                  title={`Відкотити: ${lastPreImportSnapshot.reason} (${formatDateTime(lastPreImportSnapshot.timestamp)})`}
+                  className="inline-flex min-h-[42px] items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2 text-xs font-semibold text-amber-800 transition hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300"
+                >
+                  <RotateCcw className="h-4 w-4" />
+                  <span>
+                    {undoing
+                      ? 'Відкат…'
+                      : `Відкотити останній імпорт (${formatUndoTime(lastPreImportSnapshot.timestamp)})`}
+                  </span>
+                </button>
+              )}
             </div>
 
             {/* Import Preview Summary */}

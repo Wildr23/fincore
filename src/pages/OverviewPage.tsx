@@ -4,8 +4,11 @@ import {
   Building2,
   CalendarClock,
   Camera,
+  Check,
   CreditCard,
   Landmark,
+  Repeat,
+  Shield,
   TrendingUp,
   Wallet,
 } from 'lucide-react';
@@ -20,6 +23,8 @@ import {
   YAxis,
 } from 'recharts';
 import type { FinanceStore } from '../hooks/useFinanceStore';
+import type { OvdpPayoutKey } from '../types/finance';
+import { calcRunwayMetrics } from '../utils/budgetCalc';
 import {
   formatCompactMoney,
   formatMoney,
@@ -29,6 +34,7 @@ import {
 } from '../utils/format';
 import { getTodayIsoDate } from '../utils/loanCalc';
 import { daysBetweenIsoDates } from '../utils/portfolioCalc';
+import { OvdpPurchaseModal, type PurchaseDraft } from './OvdpPage';
 
 export interface OverviewPageProps {
   store: FinanceStore;
@@ -45,6 +51,9 @@ interface UpcomingEvent {
   direction: 'inflow' | 'outflow';
   amountUah: number;
   amountUsd: number;
+  loanPaymentId?: string;
+  ovdpPayoutKey?: OvdpPayoutKey;
+  ovdpIsin?: string;
 }
 
 export function OverviewPage({ store, displayCurrency }: OverviewPageProps) {
@@ -55,14 +64,22 @@ export function OverviewPage({ store, displayCurrency }: OverviewPageProps) {
     cashSummary,
     stockSummary,
     ovdpSummary,
+    ovdpIssues,
+    ovdpPayoutOverrides,
     physicalAssetsSummary,
     loanSummaries,
+    bankTransactions,
     netWorthSnapshots,
     recordTodayNetWorthSnapshot,
+    markLoanPaymentPaid,
+    saveOvdpPayoutOverride,
   } = store;
 
   const [isSnapshotting, setIsSnapshotting] = useState(false);
   const [snapshotNotice, setSnapshotNotice] = useState<string | null>(null);
+  const [busyEventId, setBusyEventId] = useState<string | null>(null);
+  const [eventNotice, setEventNotice] = useState<string | null>(null);
+  const [reinvestDraft, setReinvestDraft] = useState<PurchaseDraft | null>(null);
   const autoSnapshotCheckedRef = useRef(false);
 
   const today = useMemo(() => getTodayIsoDate(), []);
@@ -163,6 +180,92 @@ export function OverviewPage({ store, displayCurrency }: OverviewPageProps) {
     };
   }, [loanSummaries, activeRates.usdUah]);
 
+  // Emergency Runway (months of expenses covered by Cash & Cash + OVDP)
+  const runway = useMemo(() => {
+    const activeLoanMonthlyUah = loanSummaries
+      .filter((s) => s.loan.isActive)
+      .reduce((sum, s) => {
+        const nextUnpaid = s.rows.find((r) => !r.payment.isPaid);
+        return sum + (nextUnpaid?.effectiveTotalPaymentUah ?? 0);
+      }, 0);
+
+    return calcRunwayMetrics({
+      bankTransactions,
+      cashUah: netWorthSummary.cashUah,
+      ovdpUah: netWorthSummary.ovdpUah,
+      activeLoanMonthlyUah,
+      asOfDate: today,
+    });
+  }, [
+    bankTransactions,
+    netWorthSummary.cashUah,
+    netWorthSummary.ovdpUah,
+    loanSummaries,
+    today,
+  ]);
+
+  const handleQuickPayLoan = async (ev: UpcomingEvent) => {
+    if (!ev.loanPaymentId) {
+      return;
+    }
+    setBusyEventId(ev.id);
+    setEventNotice(null);
+    try {
+      await markLoanPaymentPaid(ev.loanPaymentId, true, activeRates.usdUah);
+      setEventNotice(`Позначено як сплачений: ${ev.title} (${ev.subtitle})`);
+    } finally {
+      setBusyEventId(null);
+    }
+  };
+
+  const handleQuickConfirmOvdp = async (ev: UpcomingEvent) => {
+    if (!ev.ovdpPayoutKey) {
+      return;
+    }
+    setBusyEventId(ev.id);
+    setEventNotice(null);
+    try {
+      const existing = ovdpPayoutOverrides.find(
+        (ov) => ov.key === ev.ovdpPayoutKey,
+      );
+      await saveOvdpPayoutOverride({
+        key: ev.ovdpPayoutKey,
+        qtyOverride: existing?.qtyOverride,
+        actualUsdRate: existing?.actualUsdRate ?? activeRates.usdUah,
+        receivedConfirmed: true,
+        ...(existing?.withdrawnUah !== undefined
+          ? { withdrawnUah: existing.withdrawnUah }
+          : {}),
+      });
+      setEventNotice(`Виплату підтверджено: ${ev.title}`);
+
+      const futureIssues = ovdpIssues.filter((i) => i.maturityDate > today);
+      const sameIssue = ev.ovdpIsin
+        ? futureIssues.find((i) => i.isin === ev.ovdpIsin)
+        : undefined;
+      const targetIsin =
+        sameIssue?.isin ??
+        futureIssues[futureIssues.length - 1]?.isin ??
+        ovdpIssues[0]?.isin ??
+        '';
+      const targetIssue = ovdpIssues.find((i) => i.isin === targetIsin);
+      const defaultPrice = targetIssue?.nominalUah ?? 1000;
+      const suggestedQty = Math.max(1, Math.floor(ev.amountUah / defaultPrice));
+
+      setReinvestDraft({
+        purchaseDate: today,
+        isin: targetIsin,
+        fundingMode: 'REINVEST',
+        priceUah: String(defaultPrice),
+        quantity: String(suggestedQty),
+        usdRateAtPurchase: String(activeRates.usdUah),
+        reinvestSourceAmountUah: ev.amountUah,
+      });
+    } finally {
+      setBusyEventId(null);
+    }
+  };
+
   // Merged 60-day upcoming events (loan payments + OVDP coupons/redemptions)
   const upcoming = useMemo(() => {
     const events: UpcomingEvent[] = [];
@@ -188,6 +291,8 @@ export function OverviewPage({ store, displayCurrency }: OverviewPageProps) {
         direction: 'inflow',
         amountUah: payout.amountUah,
         amountUsd: payout.amountUsd,
+        ovdpPayoutKey: payout.key,
+        ovdpIsin: payout.isin,
       });
     }
 
@@ -213,6 +318,7 @@ export function OverviewPage({ store, displayCurrency }: OverviewPageProps) {
           direction: 'outflow',
           amountUah: row.effectiveTotalPaymentUah,
           amountUsd: row.appliedUsdEquivalent,
+          loanPaymentId: row.payment.id,
         });
       }
     }
@@ -301,6 +407,30 @@ export function OverviewPage({ store, displayCurrency }: OverviewPageProps) {
               <div className="mt-1 text-xs font-medium text-slate-500 dark:text-slate-400 tabular-nums">
                 ≈ {formatMoney(liquidSecondary, secondaryCurrency)} · готівка + ОВДП + акції
               </div>
+              {runway.monthlyBurnUah > 0 && (
+                <div
+                  className="mt-2 flex flex-wrap items-center gap-1.5"
+                  title={`Середні витрати: ${formatMoney(runway.monthlyBurnUah, 'UAH', 0)}/міс (${
+                    runway.source === 'BANK_3M'
+                      ? `останні ${runway.monthsUsed} повн. міс. виписки`
+                      : 'платежі по активних кредитах'
+                  })`}
+                >
+                  <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                    <Shield className="h-3 w-3 shrink-0" />
+                    Готівка:{' '}
+                    {runway.cashRunwayMonths !== null
+                      ? `${runway.cashRunwayMonths.toFixed(1)} міс.`
+                      : '—'}
+                  </span>
+                  <span className="inline-flex items-center gap-1 rounded-full border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-700 dark:text-indigo-300 tabular-nums">
+                    Готівка + ОВДП:{' '}
+                    {runway.cashPlusOvdpRunwayMonths !== null
+                      ? `${runway.cashPlusOvdpRunwayMonths.toFixed(1)} міс.`
+                      : '—'}
+                  </span>
+                </div>
+              )}
             </div>
           </div>
 
@@ -588,6 +718,12 @@ export function OverviewPage({ store, displayCurrency }: OverviewPageProps) {
           </div>
 
           {/* Events List */}
+          {eventNotice && (
+            <div className="mt-3 rounded-lg bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+              {eventNotice}
+            </div>
+          )}
+
           {upcoming.events.length === 0 ? (
             <div className="mt-6 rounded-xl border border-dashed border-slate-200 p-6 text-center text-sm text-slate-500 dark:border-slate-800 dark:text-slate-400">
               Запланованих платежів або виплат ОВДП у найближчі 60 днів немає.
@@ -597,10 +733,11 @@ export function OverviewPage({ store, displayCurrency }: OverviewPageProps) {
               {upcoming.events.map((ev) => {
                 const isInflow = ev.direction === 'inflow';
                 const val = pickVal(ev.amountUah, ev.amountUsd);
+                const isBusy = busyEventId === ev.id;
                 return (
                   <li
                     key={ev.id}
-                    className="flex items-center justify-between gap-3 py-2.5"
+                    className="flex flex-col gap-2 py-2.5 sm:flex-row sm:items-center sm:justify-between"
                   >
                     <div className="flex min-w-0 items-center gap-2.5">
                       <div
@@ -629,18 +766,41 @@ export function OverviewPage({ store, displayCurrency }: OverviewPageProps) {
                         </div>
                       </div>
                     </div>
-                    <div
-                      className={`shrink-0 text-sm font-semibold tabular-nums ${
-                        isInflow
-                          ? 'text-emerald-600 dark:text-emerald-400'
-                          : 'text-rose-600 dark:text-rose-400'
-                      }`}
-                    >
-                      {formatMoney(
-                        isInflow ? val : -val,
-                        displayCurrency,
-                        0,
-                        isInflow,
+                    <div className="flex shrink-0 items-center justify-between gap-2 pl-10 sm:justify-end sm:pl-0">
+                      <div
+                        className={`text-sm font-semibold tabular-nums ${
+                          isInflow
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-rose-600 dark:text-rose-400'
+                        }`}
+                      >
+                        {formatMoney(
+                          isInflow ? val : -val,
+                          displayCurrency,
+                          0,
+                          isInflow,
+                        )}
+                      </div>
+                      {ev.kind === 'LOAN_PAYMENT' ? (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleQuickPayLoan(ev)}
+                          className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 transition hover:bg-emerald-500/20 disabled:opacity-50 dark:text-emerald-300"
+                        >
+                          <Check className="h-3 w-3" />
+                          <span>Сплачено</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleQuickConfirmOvdp(ev)}
+                          className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-indigo-500/35 bg-indigo-500/10 px-2.5 py-1 text-[11px] font-semibold text-indigo-700 transition hover:bg-indigo-500/20 disabled:opacity-50 dark:text-indigo-300"
+                        >
+                          <Repeat className="h-3 w-3" />
+                          <span>Отримано / Реінвестувати</span>
+                        </button>
                       )}
                     </div>
                   </li>
@@ -761,6 +921,14 @@ export function OverviewPage({ store, displayCurrency }: OverviewPageProps) {
           )}
         </section>
       </div>
+
+      {reinvestDraft && (
+        <OvdpPurchaseModal
+          store={store}
+          draft={reinvestDraft}
+          onClose={() => setReinvestDraft(null)}
+        />
+      )}
     </div>
   );
 }

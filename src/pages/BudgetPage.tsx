@@ -2,16 +2,21 @@ import {
   AlertTriangle,
   ArrowRight,
   BookmarkPlus,
+  CalendarRange,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   FileUp,
+  Plus,
   RefreshCw,
   ShieldAlert,
+  Trash2,
   TrendingUp,
   Upload,
   Wallet,
   X,
 } from 'lucide-react';
-import { useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   Bar,
   CartesianGrid,
@@ -28,6 +33,7 @@ import type {
   BankCategoryRule,
   BankTransaction,
   BankTransactionCategory,
+  SinkingFundItem,
 } from '../types/finance';
 import {
   ALL_BANK_CATEGORIES,
@@ -37,12 +43,15 @@ import {
   type MonthlyBudgetSummary,
 } from '../utils/budgetCalc';
 import {
+  createId,
   formatCompactMoney,
   formatMoney,
   formatShortDate,
   type DisplayCurrency,
 } from '../utils/format';
 import {
+  filterNewBankTransactions,
+  findDuplicateBankTransactions,
   parseUkrsibPdf,
   type UkrsibParseResult,
 } from '../utils/ukrsibPdfParser';
@@ -68,29 +77,20 @@ function UkrsibImportModal({ store, onClose }: UkrsibImportPreviewModalProps) {
   const [error, setError] = useState<string | null>(null);
   const [parsed, setParsed] = useState<UkrsibParseResult | null>(null);
 
-  const existingIds = useMemo(
-    () => new Set(store.bankTransactions.map((t) => t.id)),
-    [store.bankTransactions],
-  );
-
   const previewStats = useMemo(() => {
     if (!parsed) {
       return { newTxs: [] as BankTransaction[], duplicateCount: 0, byCat: {} as Record<string, number> };
     }
-    const newTxs: BankTransaction[] = [];
-    let duplicateCount = 0;
+    const { newTransactions, duplicateCount } = filterNewBankTransactions(
+      store.bankTransactions,
+      parsed.transactions,
+    );
     const byCat: Record<string, number> = {};
-
-    for (const tx of parsed.transactions) {
-      if (existingIds.has(tx.id)) {
-        duplicateCount += 1;
-      } else {
-        newTxs.push(tx);
-        byCat[tx.category] = (byCat[tx.category] ?? 0) + 1;
-      }
+    for (const tx of newTransactions) {
+      byCat[tx.category] = (byCat[tx.category] ?? 0) + 1;
     }
-    return { newTxs, duplicateCount, byCat };
-  }, [parsed, existingIds]);
+    return { newTxs: newTransactions, duplicateCount, byCat };
+  }, [parsed, store.bankTransactions]);
 
   const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -126,7 +126,10 @@ function UkrsibImportModal({ store, onClose }: UkrsibImportPreviewModalProps) {
     setIsSaving(true);
     setError(null);
     try {
-      await store.bulkSaveBankTransactions(previewStats.newTxs);
+      await store.importBankTransactions(
+        previewStats.newTxs,
+        'Імпорт PDF (Укрсиб)',
+      );
       onClose();
     } catch (err) {
       setError(
@@ -318,8 +321,33 @@ export function BudgetPage({
     settings,
     saveBankTransaction,
     bulkSaveBankTransactions,
+    deduplicateBankTransactions,
     updateSettings,
   } = store;
+
+  const duplicatePlan = useMemo(
+    () => findDuplicateBankTransactions(bankTransactions),
+    [bankTransactions],
+  );
+  const duplicateCount = duplicatePlan.duplicateIds.length;
+  const [isCleaningDuplicates, setIsCleaningDuplicates] = useState(false);
+  const [dedupNotice, setDedupNotice] = useState<string | null>(null);
+
+  // Sinking funds (annual periodic expenses reserve)
+  const sinkingFunds = settings.sinkingFunds ?? [];
+  const [sinkingExpanded, setSinkingExpanded] = useState(false);
+  const [newFundName, setNewFundName] = useState('');
+  const [newFundAmount, setNewFundAmount] = useState('');
+
+  const annualSinkingTotalUah = useMemo(
+    () =>
+      sinkingFunds.reduce(
+        (sum, item) => sum + Math.max(0, item.annualAmountUah),
+        0,
+      ),
+    [sinkingFunds],
+  );
+  const monthlySinkingReserveUah = annualSinkingTotalUah / 12;
 
   const monthlySeries = useMemo(
     () => calcMonthlyBudgetSeries(bankTransactions),
@@ -468,10 +496,8 @@ export function BudgetPage({
   }, [activeSummary, displayCurrency, activeRates.usdUah]);
 
   const handleApplyToSimulator = async () => {
-    const avgFree = Math.max(
-      0,
-      Math.round(last3MonthsAvg.freeCashUah / 100) * 100,
-    );
+    const honestAvgFree = last3MonthsAvg.freeCashUah - monthlySinkingReserveUah;
+    const avgFree = Math.max(0, Math.round(honestAvgFree / 100) * 100);
     await updateSettings({
       simulatorPrefs: {
         annualDevaluationPct:
@@ -483,6 +509,46 @@ export function BudgetPage({
     setSimAppliedFeedback(true);
     setTimeout(() => setSimAppliedFeedback(false), 3500);
   };
+
+  const handleCleanupDuplicates = async () => {
+    setIsCleaningDuplicates(true);
+    setDedupNotice(null);
+    try {
+      const removed = await deduplicateBankTransactions();
+      if (removed > 0) {
+        setDedupNotice(`Видалено дублікатів: ${removed}`);
+      }
+    } finally {
+      setIsCleaningDuplicates(false);
+    }
+  };
+
+  const handleAddSinkingFund = async (e: FormEvent) => {
+    e.preventDefault();
+    const cleanName = newFundName.trim();
+    const parsedAmount = Number(newFundAmount.replace(/\s+/g, '').replace(',', '.'));
+    if (!cleanName || !Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      return;
+    }
+    const nextItem: SinkingFundItem = {
+      id: createId('sf'),
+      name: cleanName,
+      annualAmountUah: Math.round(parsedAmount * 100) / 100,
+    };
+    await updateSettings({
+      sinkingFunds: [...sinkingFunds, nextItem],
+    });
+    setNewFundName('');
+    setNewFundAmount('');
+  };
+
+  const handleRemoveSinkingFund = async (id: string) => {
+    await updateSettings({
+      sinkingFunds: sinkingFunds.filter((item) => item.id !== id),
+    });
+  };
+
+  const honestFreeCashUah = activeSummary.freeCashUah - monthlySinkingReserveUah;
 
   const handleChangeTxCategory = async (
     tx: BankTransaction,
@@ -572,15 +638,49 @@ export function BudgetPage({
           )}
         </div>
 
-        <button
-          type="button"
-          onClick={() => setImportModalOpen(true)}
-          className="inline-flex min-h-[42px] items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white shadow-xs transition hover:bg-emerald-500"
-        >
-          <FileUp className="h-4 w-4" />
-          <span>Імпорт PDF (Укрсиб)</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {duplicateCount > 0 && (
+            <button
+              type="button"
+              disabled={isCleaningDuplicates}
+              onClick={() => void handleCleanupDuplicates()}
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/12 px-3.5 py-2 text-xs font-semibold text-amber-800 shadow-xs transition hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>
+                {isCleaningDuplicates
+                  ? 'Очищення…'
+                  : `Видалити дублікати (${duplicateCount})`}
+              </span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setImportModalOpen(true)}
+            className="inline-flex min-h-[42px] items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white shadow-xs transition hover:bg-emerald-500"
+          >
+            <FileUp className="h-4 w-4" />
+            <span>Імпорт PDF (Укрсиб)</span>
+          </button>
+        </div>
       </div>
+
+      {dedupNotice && (
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 shrink-0" />
+            <span>{dedupNotice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDedupNotice(null)}
+            aria-label="Закрити"
+            className="text-emerald-700 hover:opacity-75 dark:text-emerald-300"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Traffic-Light Summary Card: «Чи вистачає ЗП?» */}
       <div
@@ -624,7 +724,7 @@ export function BudgetPage({
                 <TrendingUp className="h-3.5 w-3.5" />
                 <span>
                   {simAppliedFeedback
-                    ? `Підставлено (${formatMoney(Math.max(0, Math.round(last3MonthsAvg.freeCashUah / 100) * 100), 'UAH', 0)})`
+                    ? `Підставлено (${formatMoney(Math.max(0, Math.round((last3MonthsAvg.freeCashUah - monthlySinkingReserveUah) / 100) * 100), 'UAH', 0)})`
                     : 'Підставити середній вільний ресурс у Симулятор'}
                 </span>
               </button>
@@ -706,8 +806,10 @@ export function BudgetPage({
             >
               {fmt(activeSummary.freeCashUah, true)}
             </div>
-            <div className="mt-0.5 text-[10px] text-emerald-700/80 dark:text-emerald-300/80">
-              Потенціал під ОВДП
+            <div className="mt-0.5 text-[10px] text-emerald-700/80 dark:text-emerald-300/80 tabular-nums">
+              {monthlySinkingReserveUah > 0
+                ? `Чесний: ${fmt(honestFreeCashUah, true)}`
+                : 'Потенціал під ОВДП'}
             </div>
           </div>
 
@@ -723,6 +825,161 @@ export function BudgetPage({
             </div>
           </div>
         </div>
+      </div>
+
+      {/* Collapsible Sinking Funds Card: «Річні витрати (резерв/міс)» */}
+      <div className="rounded-2xl border border-slate-200 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900">
+        <button
+          type="button"
+          onClick={() => setSinkingExpanded((prev) => !prev)}
+          aria-expanded={sinkingExpanded}
+          className="flex w-full flex-wrap items-center justify-between gap-3 px-4 py-3.5 text-left transition hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
+        >
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-400">
+              <CalendarRange className="h-4 w-4" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                  Річні витрати (резерв/міс)
+                </h3>
+                <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300 tabular-nums">
+                  {sinkingFunds.length}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                КАСКО, страховка квартири, ТО — згладжування разових витрат у щомісячний резерв
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-right tabular-nums">
+              <div className="text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                Щомісячний резерв
+              </div>
+              <div className="text-xs font-bold text-amber-800 dark:text-amber-200">
+                {fmt(monthlySinkingReserveUah)}/міс
+              </div>
+            </div>
+            <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-right tabular-nums">
+              <div className="text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                Чесний вільний ресурс
+              </div>
+              <div
+                className={`text-xs font-bold ${
+                  honestFreeCashUah >= 0
+                    ? 'text-emerald-700 dark:text-emerald-300'
+                    : 'text-rose-600 dark:text-rose-400'
+                }`}
+              >
+                {fmt(honestFreeCashUah, true)}
+              </div>
+            </div>
+            <span className="text-slate-400">
+              {sinkingExpanded ? (
+                <ChevronUp className="h-4 w-4" />
+              ) : (
+                <ChevronDown className="h-4 w-4" />
+              )}
+            </span>
+          </div>
+        </button>
+
+        {sinkingExpanded && (
+          <div className="space-y-3 border-t border-slate-200 p-4 dark:border-slate-800">
+            {sinkingFunds.length > 0 ? (
+              <div className="divide-y divide-slate-100 rounded-xl border border-slate-200 dark:divide-slate-800 dark:border-slate-800">
+                {sinkingFunds.map((item) => (
+                  <div
+                    key={item.id}
+                    className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate font-semibold text-slate-900 dark:text-white">
+                        {item.name}
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                        {fmt(item.annualAmountUah)} / рік →{' '}
+                        <strong className="text-amber-700 dark:text-amber-300">
+                          {fmt(item.annualAmountUah / 12)} / міс
+                        </strong>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleRemoveSinkingFund(item.id)}
+                      aria-label={`Видалити ${item.name}`}
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 transition hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
+                <div className="flex items-center justify-between bg-slate-50/80 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:bg-slate-800/50 dark:text-slate-200 tabular-nums">
+                  <span>Разом за рік: {fmt(annualSinkingTotalUah)}</span>
+                  <span className="text-amber-700 dark:text-amber-300">
+                    Резерв: {fmt(monthlySinkingReserveUah)}/міс
+                  </span>
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+                <span>Швидкий шаблон:</span>
+                {[
+                  { name: 'КАСКО + ОСЦПВ', amount: '24000' },
+                  { name: 'Страховка квартири', amount: '6000' },
+                  { name: 'ТО автомобіля', amount: '12000' },
+                ].map((preset) => (
+                  <button
+                    key={preset.name}
+                    type="button"
+                    onClick={() => {
+                      setNewFundName(preset.name);
+                      setNewFundAmount(preset.amount);
+                    }}
+                    className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 transition hover:border-amber-400 hover:bg-amber-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                  >
+                    + {preset.name}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <form
+              onSubmit={(e) => void handleAddSinkingFund(e)}
+              className="flex flex-col gap-2 sm:flex-row"
+            >
+              <input
+                type="text"
+                value={newFundName}
+                onChange={(e) => setNewFundName(e.target.value)}
+                placeholder="Назва (напр. КАСКО, страховка квартири, ТО)"
+                className="min-h-[40px] flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+              />
+              <div className="flex gap-2">
+                <input
+                  type="number"
+                  min="1"
+                  step="100"
+                  value={newFundAmount}
+                  onChange={(e) => setNewFundAmount(e.target.value)}
+                  placeholder="Сума за рік (₴)"
+                  className="min-h-[40px] w-40 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white tabular-nums"
+                />
+                <button
+                  type="submit"
+                  disabled={!newFundName.trim() || !newFundAmount}
+                  className="inline-flex min-h-[40px] items-center gap-1 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-50"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>Додати</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
       </div>
 
       {/* Monthly Trend Chart */}

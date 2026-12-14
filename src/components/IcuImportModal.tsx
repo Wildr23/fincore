@@ -212,15 +212,21 @@ export function IcuImportModal({ store, onClose }: IcuImportModalProps) {
       }
 
       const purchasesToSave = Array.from(purchasesById.values());
+      const shouldUpdateOverrides =
+        (confirmCoupons && stats.unconfirmedCoupons.length > 0) ||
+        (reconcileFunding && stats.withdrawalUpdates.length > 0);
+      const hasLimitUpdate = reconciliation.remainingLimitUah !== undefined;
+
+      if (purchasesToSave.length > 0 || shouldUpdateOverrides || hasLimitUpdate) {
+        await store.saveUndoSnapshot('Імпорт PDF (ICU)');
+      }
+
       if (purchasesToSave.length > 0) {
         setImportProgress('Збереження купівель ОВДП…');
         await store.bulkSaveOvdpPurchases(purchasesToSave);
       }
 
       // 4. Auto-confirm matched Section 4 coupons & persist withdrawals
-      const shouldUpdateOverrides =
-        (confirmCoupons && stats.unconfirmedCoupons.length > 0) ||
-        (reconcileFunding && stats.withdrawalUpdates.length > 0);
       if (shouldUpdateOverrides) {
         setImportProgress('Оновлення купонних виплат…');
         const existingMap = new Map(
@@ -267,6 +273,23 @@ export function IcuImportModal({ store, onClose }: IcuImportModalProps) {
           icuLimitUpdatedAt:
             reconciliation.reportDate ?? new Date().toISOString().slice(0, 10),
         });
+      }
+
+      if (purchasesToSave.length > 0 || shouldUpdateOverrides || hasLimitUpdate) {
+        const parts: string[] = [];
+        if (stats.newTrades.length > 0) {
+          parts.push(`+${stats.newTrades.length} угод`);
+        }
+        if (confirmCoupons && stats.unconfirmedCoupons.length > 0) {
+          parts.push(`${stats.unconfirmedCoupons.length} купонів`);
+        }
+        if (hasLimitUpdate) {
+          parts.push('ліміт ICU');
+        }
+        store.notifyImportCompleted(
+          'Імпорт PDF (ICU)',
+          parts.length > 0 ? `Оновлено: ${parts.join(', ')}` : 'Звіт ICU імпортовано',
+        );
       }
 
       onClose();

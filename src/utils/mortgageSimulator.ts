@@ -53,8 +53,25 @@ export interface MortgageSimPoint {
   incomeUah: number;
   potUah: number;
   potUsd: number;
+  directPrepayBalanceUah: number;
+  directPrepayBalanceUsd: number;
   usdRate: number;
   isCrossed: boolean;
+}
+
+export interface ArbitrageComparison {
+  ovdpPayoffDate: string | null;
+  ovdpMonthsToPayoff: number | null;
+  directPayoffDate: string | null;
+  directMonthsToPayoff: number | null;
+  monthsAdvantage: number; // directMonths - ovdpMonths (>0 means OVDP faster)
+  ovdpInterestPaidUah: number;
+  directInterestPaidUah: number;
+  ovdpIncomeEarnedUah: number;
+  netAdvantageUah: number; // >0 means OVDP outperforms direct prepayment
+  netAdvantageUsd: number;
+  effectiveMortgageRatePct: number;
+  ovdpWins: boolean;
 }
 
 export interface CrossingPoint {
@@ -191,6 +208,7 @@ export interface MortgageSimulationResult {
   sensitivityMatrix: SensitivityMatrix;
   fxSensitivityTable: FxSensitivityRow[];
   plannedGoalComparison: PlannedGoalComparisonResult | null;
+  arbitrage: ArbitrageComparison;
 }
 
 interface AutoRedirectSchedule {
@@ -208,6 +226,7 @@ interface CoreSimulationOutput {
   savedInterestUah: Decimal;
   savedInterestUsd: Decimal;
   remainingMortgageTotalUsd: Decimal;
+  arbitrage: ArbitrageComparison;
 }
 
 function resolveAutoRedirect(
@@ -292,6 +311,25 @@ function runCoreSimulation(
   let crossingPoint: CrossingPoint | null = null;
   let remainingMortgageTotalUsd = ZERO;
 
+  // Direct early prepayment alternative model:
+  // Put startPotUah directly into mortgage principal at month 0, then redirect
+  // the exact same monthlyContributionUah (+ autoRedirect) into principal every month.
+  const openingBalance =
+    unpaidMortgage.length > 0
+      ? new Decimal(unpaidMortgage[0]!.remainingBalanceUah).plus(
+          unpaidMortgage[0]!.principalUah,
+        )
+      : ZERO;
+  let directBal = Decimal.max(ZERO, openingBalance.minus(startPot));
+  let directPayoffIdx: number | null =
+    unpaidMortgage.length > 0 && directBal.lte(ZERO) ? 0 : null;
+  let directInterestPaid = ZERO;
+  let directCommissionPaid = ZERO;
+
+  let ovdpInterestPaid = ZERO;
+  let ovdpCommissionPaid = ZERO;
+  let ovdpIncomeEarned = ZERO;
+
   for (let k = 0; k < unpaidMortgage.length; k++) {
     const payment = unpaidMortgage[k]!;
     const dueYearMonth = payment.dueDate.slice(0, 7);
@@ -327,6 +365,50 @@ function runCoreSimulation(
       : ZERO;
     remainingMortgageTotalUsd = remainingMortgageTotalUsd.plus(paymentUsd);
 
+    // Track OVDP strategy mortgage interest/commission + OVDP income up to crossing
+    if (crossingPoint === null) {
+      ovdpInterestPaid = ovdpInterestPaid.plus(payment.interestUah);
+      ovdpCommissionPaid = ovdpCommissionPaid.plus(payment.commissionUah);
+      ovdpIncomeEarned = ovdpIncomeEarned.plus(income);
+    }
+
+    // Step direct prepayment balance for month k
+    if (directBal.gt(ZERO)) {
+      const annualMortgageRatePct =
+        mortgageLoan.rateStepUpDate &&
+        mortgageLoan.rateStepUpPct !== undefined &&
+        payment.dueDate >= mortgageLoan.rateStepUpDate
+          ? mortgageLoan.rateStepUpPct
+          : mortgageLoan.rateInitialPct;
+      const monthlyMortgageRate = new Decimal(annualMortgageRatePct)
+        .div(HUNDRED)
+        .div(TWELVE);
+      const directInterest = directBal.mul(monthlyMortgageRate);
+      const directComm = new Decimal(payment.commissionUah);
+      const totalAvailable = new Decimal(payment.totalPaymentUah).plus(contrib);
+      const payoffRequired = directBal.plus(directInterest).plus(directComm);
+
+      directInterestPaid = directInterestPaid.plus(directInterest);
+      directCommissionPaid = directCommissionPaid.plus(directComm);
+
+      if (totalAvailable.gte(payoffRequired)) {
+        directBal = ZERO;
+        if (directPayoffIdx === null) {
+          directPayoffIdx = k;
+        }
+      } else {
+        const principalReduction = Decimal.max(
+          ZERO,
+          totalAvailable.minus(directInterest).minus(directComm),
+        );
+        directBal = Decimal.max(ZERO, directBal.minus(principalReduction));
+        if (directBal.lte(ZERO) && directPayoffIdx === null) {
+          directPayoffIdx = k;
+        }
+      }
+    }
+
+    const directPrepayBalanceUsd = hasUsdRate ? directBal.div(usdRate) : ZERO;
     const isCrossed = pot.gte(remainingBal);
 
     if (crossingPoint === null && isCrossed) {
@@ -362,6 +444,8 @@ function runCoreSimulation(
       incomeUah: income.toNumber(),
       potUah: pot.toNumber(),
       potUsd: potUsd.toNumber(),
+      directPrepayBalanceUah: directBal.toNumber(),
+      directPrepayBalanceUsd: directPrepayBalanceUsd.toNumber(),
       usdRate: usdRate.toNumber(),
       isCrossed,
     });
@@ -383,6 +467,44 @@ function runCoreSimulation(
     }
   }
 
+  // Arbitrage comparison: net UAH advantage of OVDP over direct prepayment
+  // Net cost(Direct) - Net cost(OVDP) =
+  //   ovdpIncomeEarned - (ovdpInterestPaid - directInterestPaid) - (ovdpCommissionPaid - directCommissionPaid)
+  const netAdvantageUah = ovdpIncomeEarned
+    .minus(ovdpInterestPaid.minus(directInterestPaid))
+    .minus(ovdpCommissionPaid.minus(directCommissionPaid));
+  const refUsdRate =
+    crossingPoint?.usdRate ??
+    (directPayoffIdx !== null ? series[directPayoffIdx]?.usdRate : undefined) ??
+    params.currentUsdRate;
+  const netAdvantageUsd =
+    refUsdRate > 0 ? netAdvantageUah.div(refUsdRate) : ZERO;
+
+  const ovdpMonthsToPayoff = crossingPoint?.monthsToCrossing ?? null;
+  const directMonthsToPayoff =
+    directPayoffIdx !== null ? directPayoffIdx + 1 : null;
+  const directPayoffDate =
+    directPayoffIdx !== null ? (series[directPayoffIdx]?.dueDate ?? null) : null;
+  const monthsAdvantage =
+    ovdpMonthsToPayoff !== null && directMonthsToPayoff !== null
+      ? directMonthsToPayoff - ovdpMonthsToPayoff
+      : 0;
+
+  const arbitrage: ArbitrageComparison = {
+    ovdpPayoffDate: crossingPoint?.date ?? null,
+    ovdpMonthsToPayoff,
+    directPayoffDate,
+    directMonthsToPayoff,
+    monthsAdvantage,
+    ovdpInterestPaidUah: ovdpInterestPaid.toNumber(),
+    directInterestPaidUah: directInterestPaid.toNumber(),
+    ovdpIncomeEarnedUah: ovdpIncomeEarned.toNumber(),
+    netAdvantageUah: netAdvantageUah.toNumber(),
+    netAdvantageUsd: netAdvantageUsd.toNumber(),
+    effectiveMortgageRatePct: mortgageLoan.rateInitialPct,
+    ovdpWins: netAdvantageUah.gte(ZERO),
+  };
+
   return {
     monthlyRate,
     netAnnualYield,
@@ -392,6 +514,7 @@ function runCoreSimulation(
     savedInterestUah,
     savedInterestUsd,
     remainingMortgageTotalUsd,
+    arbitrage,
   };
 }
 
@@ -789,6 +912,8 @@ export function simulatePlannedGoalStrategies(params: {
         incomeUah: income.toNumber(),
         potUah: pot.toNumber(),
         potUsd: potUsd.toNumber(),
+        directPrepayBalanceUah: 0,
+        directPrepayBalanceUsd: 0,
         usdRate: fx.toNumber(),
         isCrossed,
         plannedLoanRemainingUah: plannedLoanRemUah.toNumber(),
@@ -1206,5 +1331,6 @@ export function simulateMortgage(
     },
     fxSensitivityTable,
     plannedGoalComparison,
+    arbitrage: core.arbitrage,
   };
 }

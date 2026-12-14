@@ -44,6 +44,12 @@ export interface BankCategoryRule {
   direction?: 'IN' | 'OUT' | 'ANY';
 }
 
+export interface SinkingFundItem {
+  id: string;
+  name: string;
+  annualAmountUah: number;
+}
+
 export interface PhysicalAsset {
   id: string;
   name: string;
@@ -211,6 +217,13 @@ export interface AppSettings {
   icuInvestmentLimitUah?: number;
   icuLimitUpdatedAt?: string;
   bankCategoryRules?: BankCategoryRule[];
+  sinkingFunds?: SinkingFundItem[];
+}
+
+export interface PreImportSnapshot {
+  timestamp: string; // ISO timestamp
+  reason: string;
+  data: FinCoreData;
 }
 
 export interface MetaRecord<T = unknown> {
@@ -257,6 +270,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   ovdpGoalUah: 0,
   finnhubKey: '',
   googleClientId: '',
+  sinkingFunds: [],
   simulatorPrefs: {
     annualDevaluationPct: 5,
     plannedGoal: DEFAULT_PLANNED_GOAL_PREFS,

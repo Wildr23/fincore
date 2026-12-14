@@ -931,3 +931,72 @@ export function calcPhysicalAssetsSummary(
     totalEquityUsd: totalEquityUsd.toNumber(),
   };
 }
+
+export interface OvdpBondLadderPoint {
+  period: string; // e.g. '2027 H1', '2027 H2'
+  couponsUah: number;
+  redemptionsUah: number;
+  totalUah: number;
+  couponsUsd: number;
+  redemptionsUsd: number;
+  totalUsd: number;
+}
+
+/**
+ * Groups all future unpaid OVDP cash flows by half-year (YYYY H1 / YYYY H2)
+ * split into coupons vs nominal redemptions for the Bond Ladder chart.
+ */
+export function buildOvdpBondLadder(
+  payouts: OvdpPayoutRow[],
+): OvdpBondLadderPoint[] {
+  const buckets = new Map<string, OvdpBondLadderPoint>();
+
+  for (const row of payouts) {
+    if (row.isPaid || row.eligibleQty <= 0 || row.amountUah <= 0) {
+      continue;
+    }
+    const year = row.date.slice(0, 4);
+    const month = Number(row.date.slice(5, 7));
+    if (!year || !Number.isFinite(month) || month < 1 || month > 12) {
+      continue;
+    }
+    const half = month <= 6 ? 'H1' : 'H2';
+    const period = `${year} ${half}`;
+
+    let bucket = buckets.get(period);
+    if (!bucket) {
+      bucket = {
+        period,
+        couponsUah: 0,
+        redemptionsUah: 0,
+        totalUah: 0,
+        couponsUsd: 0,
+        redemptionsUsd: 0,
+        totalUsd: 0,
+      };
+      buckets.set(period, bucket);
+    }
+
+    if (row.type === 'REDEMPTION') {
+      bucket.redemptionsUah += row.amountUah;
+      bucket.redemptionsUsd += row.amountUsd;
+    } else {
+      bucket.couponsUah += row.amountUah;
+      bucket.couponsUsd += row.amountUsd;
+    }
+    bucket.totalUah += row.amountUah;
+    bucket.totalUsd += row.amountUsd;
+  }
+
+  return Array.from(buckets.values())
+    .sort((a, b) => a.period.localeCompare(b.period))
+    .map((b) => ({
+      ...b,
+      couponsUah: Math.round(b.couponsUah * 100) / 100,
+      redemptionsUah: Math.round(b.redemptionsUah * 100) / 100,
+      totalUah: Math.round(b.totalUah * 100) / 100,
+      couponsUsd: Math.round(b.couponsUsd * 100) / 100,
+      redemptionsUsd: Math.round(b.redemptionsUsd * 100) / 100,
+      totalUsd: Math.round(b.totalUsd * 100) / 100,
+    }));
+}

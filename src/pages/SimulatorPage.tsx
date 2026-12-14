@@ -153,6 +153,23 @@ function SimulatorChartTooltip({
             {formatMoney(potPrimary, chartCurrency, 0)}
           </span>
         </div>
+        {!goalPoint && (
+          <div className="flex items-center justify-between gap-4">
+            <span className="flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
+              <span className="h-2 w-2 rounded-full bg-sky-500" />
+              Дострокове в тіло
+            </span>
+            <span className="font-semibold tabular-nums text-sky-600 dark:text-sky-400">
+              {formatMoney(
+                chartCurrency === 'UAH'
+                  ? point.directPrepayBalanceUah
+                  : point.directPrepayBalanceUsd,
+                chartCurrency,
+                0,
+              )}
+            </span>
+          </div>
+        )}
         <div className="flex items-center justify-between gap-4 border-t border-slate-100 pt-1.5 dark:border-slate-800">
           <span className="text-slate-500 dark:text-slate-400">Різниця</span>
           <span
@@ -1245,6 +1262,90 @@ export function SimulatorPage({ store, displayCurrency }: SimulatorPageProps) {
         </div>
       </section>
 
+      {/* Arbitrage KPI Badge: ОВДП vs Дострокове в тіло єОселі */}
+      <section
+        className={`rounded-2xl border p-4 shadow-sm ${
+          sim.arbitrage.ovdpWins
+            ? 'border-emerald-500/35 bg-emerald-500/8 dark:bg-emerald-500/10'
+            : 'border-sky-500/35 bg-sky-500/8 dark:bg-sky-500/10'
+        }`}
+      >
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-start gap-2.5">
+            <div
+              className={`mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
+                sim.arbitrage.ovdpWins
+                  ? 'bg-emerald-600 text-white'
+                  : 'bg-sky-600 text-white'
+              }`}
+            >
+              <ArrowRightLeft className="h-4 w-4" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Арбітраж (ОВДП vs Дострокове)
+                </h2>
+                <span
+                  className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                    sim.arbitrage.ovdpWins
+                      ? 'bg-emerald-600/15 text-emerald-800 dark:text-emerald-300'
+                      : 'bg-sky-600/15 text-sky-800 dark:text-sky-300'
+                  }`}
+                >
+                  {sim.arbitrage.ovdpWins
+                    ? `ОВДП вигідніше (${formatPercent(sim.netAnnualYieldPct, 1)} vs ${formatPercent(sim.arbitrage.effectiveMortgageRatePct, 1)})`
+                    : `Дострокове вигідніше (${formatPercent(sim.arbitrage.effectiveMortgageRatePct, 1)} vs ${formatPercent(sim.netAnnualYieldPct, 1)})`}
+                </span>
+              </div>
+              <p className="mt-1 text-xs text-slate-600 dark:text-slate-300 tabular-nums">
+                Закриття ОВДП:{' '}
+                <strong>
+                  {sim.arbitrage.ovdpPayoffDate
+                    ? formatShortDate(sim.arbitrage.ovdpPayoffDate)
+                    : '—'}
+                </strong>{' '}
+                vs Дострокове в тіло:{' '}
+                <strong>
+                  {sim.arbitrage.directPayoffDate
+                    ? formatShortDate(sim.arbitrage.directPayoffDate)
+                    : '—'}
+                </strong>
+                {sim.arbitrage.monthsAdvantage !== 0 && (
+                  <span className="ml-1.5 font-semibold">
+                    (
+                    {sim.arbitrage.monthsAdvantage > 0
+                      ? `ОВДП швидше на ${sim.arbitrage.monthsAdvantage} міс.`
+                      : `Дострокове швидше на ${Math.abs(sim.arbitrage.monthsAdvantage)} міс.`}
+                    )
+                  </span>
+                )}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-baseline gap-2 self-start rounded-xl bg-white/85 px-3.5 py-2 shadow-xs dark:bg-slate-900/80 sm:self-auto">
+            <div className="text-right tabular-nums">
+              <div className="text-[10px] font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                Чиста вигода ОВДП
+              </div>
+              <div
+                className={`text-lg font-bold ${
+                  sim.arbitrage.netAdvantageUah >= 0
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-sky-600 dark:text-sky-400'
+                }`}
+              >
+                {formatMoney(sim.arbitrage.netAdvantageUah, 'UAH', 0, true)}
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                ≈ {formatMoney(sim.arbitrage.netAdvantageUsd, 'USD', 0, true)}
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
       {/* Mortgage USD Breakeven & Effective $/m² Block */}
       <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900 sm:p-5">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -1503,6 +1604,22 @@ export function SimulatorPage({ store, displayCurrency }: SimulatorPageProps) {
                 dot={false}
                 isAnimationActive={false}
               />
+              {!activeGoalStrategy && (
+                <Line
+                  type="monotone"
+                  dataKey={
+                    chartCurrency === 'UAH'
+                      ? 'directPrepayBalanceUah'
+                      : 'directPrepayBalanceUsd'
+                  }
+                  name="Дострокове в тіло єОселі"
+                  stroke="#0ea5e9"
+                  strokeWidth={2}
+                  strokeDasharray="6 3"
+                  dot={false}
+                  isAnimationActive={false}
+                />
+              )}
             </LineChart>
           </ResponsiveContainer>
         </div>
@@ -1517,6 +1634,12 @@ export function SimulatorPage({ store, displayCurrency }: SimulatorPageProps) {
             <span className="h-2.5 w-2.5 rounded-full bg-emerald-500" />
             Портфель ОВДП
           </span>
+          {!activeGoalStrategy && (
+            <span className="inline-flex items-center gap-1.5">
+              <span className="h-0.5 w-4 border-t-2 border-dashed border-sky-500" />
+              Дострокове в тіло єОселі
+            </span>
+          )}
           {goalComparison && (
             <span className="inline-flex items-center gap-1.5">
               <span className="h-0.5 w-4 border-t-2 border-dashed border-indigo-500" />

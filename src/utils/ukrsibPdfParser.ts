@@ -70,13 +70,32 @@ export function dmyToIsoDate(dmy: string): string {
   return `${match[3]}-${match[2]}-${match[1]}`;
 }
 
-export function normalizeDescriptionForId(desc: string): string {
+export function normalizeBankDescription(desc: string): string {
   return desc
+    .replace(/\bSalary\b/gi, ' ')
+    .replace(/\bUA\d{27}\b/gi, ' ')
+    .replace(/\b\d{6}\*{4,6}\d{4}\b/g, ' ')
     .toLowerCase()
     .replace(/[\s\u00A0]+/g, ' ')
     .replace(/[^a-zа-яіїєґ0-9 ]/gi, '')
     .trim()
     .replace(/\s+/g, '_');
+}
+
+export function normalizeDescriptionForId(desc: string): string {
+  return normalizeBankDescription(desc);
+}
+
+/**
+ * Canonical content base key ignoring transaction ID differences
+ * (e.g. seeded `ukrsib-YYYY-MM-DD-0001` vs PDF hash IDs).
+ */
+export function buildBankTransactionBaseKey(
+  tx: Pick<BankTransaction, 'date' | 'amountUah' | 'description'>,
+): string {
+  const amountCents = Math.round(tx.amountUah * 100);
+  const descKey = normalizeBankDescription(tx.description).slice(0, 32);
+  return `${tx.date}|${amountCents}|${descKey}`;
 }
 
 export function buildBankTransactionId(
@@ -88,6 +107,133 @@ export function buildBankTransactionId(
   const normalizedDesc = normalizeDescriptionForId(description).slice(0, 40);
   const amountKey = amountUah.toFixed(2);
   return `${date}_${amountKey}_${normalizedDesc}_${seqIndexOnSameDay}`;
+}
+
+export interface BankTransactionFilterResult {
+  newTransactions: BankTransaction[];
+  duplicateCount: number;
+}
+
+/**
+ * Deduplicates incoming UKRSIB transactions against existing records using
+ * canonical content fingerprints with per-key occurrence counters (#1, #2, ...),
+ * completely ignoring `id` differences.
+ */
+export function filterNewBankTransactions(
+  existing: BankTransaction[],
+  incoming: BankTransaction[],
+): BankTransactionFilterResult {
+  const existingIds = new Set(existing.map((tx) => tx.id));
+  const existingCounts = new Map<string, number>();
+
+  for (const tx of existing) {
+    const baseKey = buildBankTransactionBaseKey(tx);
+    existingCounts.set(baseKey, (existingCounts.get(baseKey) ?? 0) + 1);
+  }
+
+  const incomingCounts = new Map<string, number>();
+  const newTransactions: BankTransaction[] = [];
+  let duplicateCount = 0;
+
+  for (const tx of incoming) {
+    const baseKey = buildBankTransactionBaseKey(tx);
+    const occ = (incomingCounts.get(baseKey) ?? 0) + 1;
+    incomingCounts.set(baseKey, occ);
+
+    const existingCount = existingCounts.get(baseKey) ?? 0;
+    if (existingIds.has(tx.id) || occ <= existingCount) {
+      duplicateCount += 1;
+    } else {
+      newTransactions.push(tx);
+    }
+  }
+
+  return { newTransactions, duplicateCount };
+}
+
+const PDF_HASH_ID_RE = /^\d{4}-\d{2}-\d{2}_.+_(\d+)$/;
+
+function classifyBankIdFamily(tx: BankTransaction): {
+  family: string;
+  priority: number;
+  explicitOcc?: number;
+} {
+  if (tx.id.startsWith('ukrsib-')) {
+    return { family: 'ukrsib_seed', priority: 0 };
+  }
+  const hashMatch = tx.id.match(PDF_HASH_ID_RE);
+  if (hashMatch) {
+    return {
+      family: 'pdf_hash',
+      priority: 1,
+      explicitOcc: Number(hashMatch[1]) + 1,
+    };
+  }
+  const prefixMatch = tx.id.match(/^([a-zA-Z]+)[-_]/);
+  const family = prefixMatch ? `prefix_${prefixMatch[1]!.toLowerCase()}` : 'other';
+  return { family, priority: tx.source === 'MANUAL' ? 0 : 2 };
+}
+
+export interface BankDuplicateCleanupPlan {
+  duplicateIds: string[];
+  kept: BankTransaction[];
+}
+
+/**
+ * Detects duplicate rows already persisted in `bankTransactions` (e.g. legacy
+ * `ukrsib-YYYY-MM-DD-0001` rows doubled by a PDF re-import with hash IDs)
+ * while preserving genuine same-day repeated transactions within the same source batch.
+ */
+export function findDuplicateBankTransactions(
+  transactions: BankTransaction[],
+): BankDuplicateCleanupPlan {
+  if (transactions.length <= 1) {
+    return { duplicateIds: [], kept: transactions };
+  }
+
+  const annotated = transactions.map((tx) => {
+    const meta = classifyBankIdFamily(tx);
+    return {
+      tx,
+      baseKey: buildBankTransactionBaseKey(tx),
+      ...meta,
+    };
+  });
+
+  // Sort deterministically: keep seeded/manual rows before hash-imported duplicates
+  annotated.sort((a, b) => {
+    if (a.priority !== b.priority) {
+      return a.priority - b.priority;
+    }
+    return a.tx.id.localeCompare(b.tx.id);
+  });
+
+  // Assign per-(family, baseKey) occurrence counter (#1, #2, ...)
+  const familyKeyCounts = new Map<string, number>();
+  const seenFingerprints = new Set<string>();
+  const duplicateIds: string[] = [];
+  const kept: BankTransaction[] = [];
+
+  for (const item of annotated) {
+    let occ: number;
+    if (item.explicitOcc !== undefined) {
+      occ = item.explicitOcc;
+    } else {
+      const fk = `${item.family}::${item.baseKey}`;
+      occ = (familyKeyCounts.get(fk) ?? 0) + 1;
+      familyKeyCounts.set(fk, occ);
+    }
+
+    const fingerprint = `${item.baseKey}#${occ}`;
+    if (seenFingerprints.has(fingerprint)) {
+      duplicateIds.push(item.tx.id);
+    } else {
+      seenFingerprints.add(fingerprint);
+      kept.push(item.tx);
+    }
+  }
+
+  return { duplicateIds, kept };
 }
 
 /**

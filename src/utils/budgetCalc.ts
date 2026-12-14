@@ -192,3 +192,78 @@ export function averageMonthlySummaries(
     txCount: Math.round(avg((m) => m.txCount)),
   };
 }
+
+export interface RunwayInput {
+  bankTransactions: BankTransaction[];
+  cashUah: number;
+  ovdpUah: number;
+  activeLoanMonthlyUah?: number;
+  asOfDate?: string; // ISO YYYY-MM-DD
+}
+
+export interface RunwayMetrics {
+  monthlyBurnUah: number;
+  cashRunwayMonths: number | null;
+  cashPlusOvdpRunwayMonths: number | null;
+  source: 'BANK_3M' | 'LOANS_FALLBACK' | 'NONE';
+  monthsUsed: number;
+}
+
+/**
+ * Calculates emergency runway (in months) using average monthly burn
+ * (`CREDIT_* + INSURANCE + LIVING`, excluding `OVDP_TRANSFER`) from the last
+ * 3 full calendar months of bank transactions, falling back to active loan
+ * monthly obligations if no bank history exists.
+ */
+export function calcRunwayMetrics(input: RunwayInput): RunwayMetrics {
+  const currentYearMonth = (
+    input.asOfDate ?? new Date().toISOString().slice(0, 10)
+  ).slice(0, 7);
+
+  const series = calcMonthlyBudgetSeries(input.bankTransactions);
+  const fullMonths = series.filter((m) => m.month < currentYearMonth);
+  const candidateSlice =
+    fullMonths.length > 0 ? fullMonths.slice(-3) : series.slice(-3);
+
+  let bankBurnSum = 0;
+  for (const m of candidateSlice) {
+    bankBurnSum += m.totalCreditsUah + m.insuranceUah + m.livingUah;
+  }
+
+  let monthlyBurnUah = 0;
+  let source: RunwayMetrics['source'] = 'NONE';
+  let monthsUsed = 0;
+
+  if (candidateSlice.length > 0 && bankBurnSum > 0) {
+    monthlyBurnUah = bankBurnSum / candidateSlice.length;
+    source = 'BANK_3M';
+    monthsUsed = candidateSlice.length;
+  } else if (
+    input.activeLoanMonthlyUah !== undefined &&
+    input.activeLoanMonthlyUah > 0
+  ) {
+    monthlyBurnUah = input.activeLoanMonthlyUah;
+    source = 'LOANS_FALLBACK';
+  }
+
+  if (monthlyBurnUah <= 0) {
+    return {
+      monthlyBurnUah: 0,
+      cashRunwayMonths: null,
+      cashPlusOvdpRunwayMonths: null,
+      source: 'NONE',
+      monthsUsed: 0,
+    };
+  }
+
+  const safeCash = Math.max(0, input.cashUah);
+  const safeCashPlusOvdp = Math.max(0, input.cashUah + input.ovdpUah);
+
+  return {
+    monthlyBurnUah,
+    cashRunwayMonths: safeCash / monthlyBurnUah,
+    cashPlusOvdpRunwayMonths: safeCashPlusOvdp / monthlyBurnUah,
+    source,
+    monthsUsed,
+  };
+}

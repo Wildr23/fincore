@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  BarChart3,
   Check,
   CheckCircle2,
   Coins,
@@ -14,6 +15,16 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Legend,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
 import { IcuImportModal } from '../components/IcuImportModal';
 import type { FinanceStore } from '../hooks/useFinanceStore';
 import type {
@@ -24,6 +35,7 @@ import type {
 } from '../types/finance';
 import {
   createId,
+  formatCompactMoney,
   formatMoney,
   formatNumber,
   formatPercent,
@@ -33,6 +45,7 @@ import {
 } from '../utils/format';
 import { getTodayIsoDate } from '../utils/loanCalc';
 import {
+  buildOvdpBondLadder,
   splitOvdpPurchaseFunding,
   type OvdpFundingMode,
   type OvdpPayoutRow,
@@ -46,7 +59,7 @@ export interface OvdpPageProps {
 type OvdpTab = 'payouts' | 'purchases' | 'issues';
 type PayoutFilter = 'all' | 'upcoming' | 'paid';
 
-interface PurchaseDraft {
+export interface PurchaseDraft {
   existingId?: string;
   purchaseDate: string;
   isin: string;
@@ -59,7 +72,7 @@ interface PurchaseDraft {
   reinvestSourceAmountUah?: number;
 }
 
-interface PurchaseModalProps {
+export interface PurchaseModalProps {
   store: FinanceStore;
   draft: PurchaseDraft;
   onClose: () => void;
@@ -69,7 +82,7 @@ function round2(val: number): number {
   return Math.round(val * 100) / 100;
 }
 
-function OvdpPurchaseModal({ store, draft, onClose }: PurchaseModalProps) {
+export function OvdpPurchaseModal({ store, draft, onClose }: PurchaseModalProps) {
   const [purchaseDate, setPurchaseDate] = useState(draft.purchaseDate);
   const [isin, setIsin] = useState(draft.isin);
   const [fundingMode, setFundingMode] = useState<OvdpFundingMode>(
@@ -1303,6 +1316,11 @@ export function OvdpPage({ store, displayCurrency }: OvdpPageProps) {
     [ovdpPurchases],
   );
 
+  const bondLadderData = useMemo(
+    () => buildOvdpBondLadder(ovdpSummary.payouts),
+    [ovdpSummary.payouts],
+  );
+
   const pickVal = (uah: number, usd: number) =>
     displayCurrency === 'UAH' ? uah : usd;
 
@@ -1409,7 +1427,7 @@ export function OvdpPage({ store, displayCurrency }: OvdpPageProps) {
   };
 
   return (
-    <div className="space-y-5 pb-20 lg:pb-8">
+    <div className="min-w-0 max-w-full space-y-5 pb-20 lg:pb-8">
       {/* Header Bar: ICU Limit Badge + PDF Import */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
@@ -1642,6 +1660,95 @@ export function OvdpPage({ store, displayCurrency }: OvdpPageProps) {
           />
         </div>
       </section>
+
+      {/* OVDP Bond Ladder (Half-Year Stacked Bar Chart) */}
+      {bondLadderData.length > 0 && (
+        <section className="min-w-0 max-w-full rounded-2xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-indigo-500/15 text-indigo-600 dark:text-indigo-400">
+                <BarChart3 className="h-4 w-4" />
+              </div>
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                  Драбина ОВДП (майбутні виплати по півріччях)
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Купони та погашення номіналу за всіма майбутніми виплатами
+                </p>
+              </div>
+            </div>
+            <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300 tabular-nums">
+              {bondLadderData.length} півріч
+            </span>
+          </div>
+
+          <div className="h-56 w-full min-w-0 max-w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart
+                data={bondLadderData}
+                margin={{ top: 8, right: 12, left: 0, bottom: 0 }}
+              >
+                <CartesianGrid
+                  strokeDasharray="3 3"
+                  stroke="rgba(148, 163, 184, 0.2)"
+                />
+                <XAxis
+                  dataKey="period"
+                  tick={{ fontSize: 11, fill: '#94a3b8' }}
+                  tickLine={false}
+                  axisLine={false}
+                />
+                <YAxis
+                  tick={{ fontSize: 11, fill: '#94a3b8' }}
+                  tickLine={false}
+                  axisLine={false}
+                  width={72}
+                  tickFormatter={(v: number) =>
+                    formatCompactMoney(v, displayCurrency)
+                  }
+                />
+                <Tooltip
+                  formatter={(value, name) => [
+                    formatMoney(Number(value ?? 0), displayCurrency, 0),
+                    String(name),
+                  ]}
+                  contentStyle={{
+                    borderRadius: '12px',
+                    border: '1px solid rgba(148, 163, 184, 0.25)',
+                    backgroundColor: 'rgba(15, 23, 42, 0.94)',
+                    color: '#f8fafc',
+                    fontSize: '12px',
+                  }}
+                />
+                <Legend wrapperStyle={{ fontSize: '12px' }} />
+                <Bar
+                  dataKey={
+                    displayCurrency === 'UAH' ? 'couponsUah' : 'couponsUsd'
+                  }
+                  stackId="ladder"
+                  name="Купони"
+                  fill="#10b981"
+                  radius={[0, 0, 0, 0]}
+                  isAnimationActive={false}
+                />
+                <Bar
+                  dataKey={
+                    displayCurrency === 'UAH'
+                      ? 'redemptionsUah'
+                      : 'redemptionsUsd'
+                  }
+                  stackId="ladder"
+                  name="Погашення номіналу"
+                  fill="#6366f1"
+                  radius={[4, 4, 0, 0]}
+                  isAnimationActive={false}
+                />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </section>
+      )}
 
       {/* Segmented Tabs + Contextual Action */}
       <div className="flex flex-wrap items-center justify-between gap-3">
