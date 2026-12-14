@@ -1,3 +1,4 @@
+import Decimal from 'decimal.js';
 import type {
   OvdpIssue,
   OvdpPayoutKey,
@@ -5,9 +6,23 @@ import type {
   OvdpPurchase,
 } from '../types/finance';
 import { extractPdfPagesText } from './pdfExtractor';
+import { splitOvdpPurchaseFunding } from './portfolioCalc';
 import { dmyToIsoDate, parseUaNumber } from './ukrsibPdfParser';
 
+const ZERO = new Decimal(0);
+
 export type IcuTradeOperation = 'BUY' | 'SELL';
+
+export type IcuCashOperationType = 'DEPOSIT' | 'COUPON' | 'WITHDRAWAL';
+
+export interface IcuCashOperation {
+  date: string; // YYYY-MM-DD
+  type: IcuCashOperationType;
+  /** Positive for DEPOSIT/COUPON, negative for WITHDRAWAL. */
+  amountUah: number;
+  currency: string;
+  description: string;
+}
 
 export interface IcuParsedTrade {
   orderNumber: string;
@@ -36,6 +51,7 @@ export interface IcuReportParseResult {
   periodTo?: string;
   trades: IcuParsedTrade[];
   couponPayouts: IcuCouponPayout[];
+  cashOperations: IcuCashOperation[];
   investmentLimitUah?: number;
   remainingLimitUah?: number;
 }
@@ -47,6 +63,9 @@ export interface IcuReconciledTrade {
   status: IcuTradeMatchStatus;
   existingPurchase?: OvdpPurchase;
   suggestedReinvestment: boolean;
+  suggestedReinvestedAmountUah: number;
+  suggestedOwnAmountUah: number;
+  fundingDrift: boolean;
   reinvestmentHint?: string;
 }
 
@@ -56,6 +75,8 @@ export interface IcuMatchedCoupon {
   matchedIsin?: string;
   matchedScheduleDate?: string;
   alreadyConfirmed: boolean;
+  suggestedWithdrawnUah?: number;
+  needsWithdrawalUpdate: boolean;
 }
 
 export interface IcuReconciliationResult {
@@ -76,8 +97,8 @@ const ORDER_START_RE = /ЗМФ?-\d{6}-\d+/g;
 const TRADE_DETAIL_RE =
   /^(ЗМФ?-\d{6}-\d+)\s+(\d{2}\.\d{2}\.\d{4})\s+.*?(Купівля|Продаж)\s+([^\s]+)\s+(\d{2}\.\d{2}\.\d{4})\s+.*?(UA\d{10})\s+(\d+)\s+(\d{1,3}(?:\s\d{3})*,\d{2})\s+(\d{1,3}(?:\s\d{3})*,\d{2})\s+(UAH|USD|EUR)(.*)$/;
 
-const COUPON_LINE_RE =
-  /(\d{2}\.\d{2}\.\d{4})\s+Зарахування купонного доходу за ФІ\s+(\d{1,3}(?:\s\d{3})*,\d{2})\s+(UAH|USD|EUR)/gi;
+const SECTION4_CASH_LINE_RE =
+  /(\d{2}\.\d{2}\.\d{4})\s+(Зарахування купонного доходу за ФІ|Зарахування ГК|Списання ГК)\s+(-?\d{1,3}(?:\s\d{3})*,\d{2})\s+(UAH|USD|EUR)/gi;
 
 const LIMIT_ROW_RE =
   /\bUAH\s+(\d{1,3}(?:\s\d{3})*,\d{2})(?:\s+(\d{1,3}(?:\s\d{3})*,\d{2}))?/;
@@ -204,27 +225,58 @@ export function parseIcuReportText(
     }
   }
 
-  // Section 4: Non-trade cash operations (coupon payouts)
+  // Section 4: Non-trade cash operations (deposits, coupon payouts, withdrawals)
   const sec4Raw = sliceSection(rawText, SECTION_4_MARKER, [
     SECTION_5_MARKER,
     SECTION_6_MARKER,
   ]);
 
+  const cashOperations: IcuCashOperation[] = [];
   const couponPayouts: IcuCouponPayout[] = [];
   if (sec4Raw) {
     const flat4 = sec4Raw.replace(/\s+/g, ' ');
     let cm: RegExpExecArray | null;
-    COUPON_LINE_RE.lastIndex = 0;
-    while ((cm = COUPON_LINE_RE.exec(flat4)) !== null) {
+    SECTION4_CASH_LINE_RE.lastIndex = 0;
+    while ((cm = SECTION4_CASH_LINE_RE.exec(flat4)) !== null) {
       const date = dmyToIsoDate(cm[1]!);
-      const amountUah = parseUaNumber(cm[2]!);
-      const currency = cm[3]!;
-      if (date && Number.isFinite(amountUah) && amountUah > 0) {
+      const rawDesc = cm[2]!.trim();
+      const rawAmount = parseUaNumber(cm[3]!);
+      const currency = cm[4]!;
+      if (!date || !Number.isFinite(rawAmount) || rawAmount === 0) {
+        continue;
+      }
+
+      const lowerDesc = rawDesc.toLowerCase();
+      if (lowerDesc.includes('купонного доходу')) {
+        const amountUah = Math.abs(rawAmount);
+        cashOperations.push({
+          date,
+          type: 'COUPON',
+          amountUah,
+          currency,
+          description: 'Зарахування купонного доходу за ФІ',
+        });
         couponPayouts.push({
           date,
           amountUah,
           currency,
           description: 'Зарахування купонного доходу за ФІ',
+        });
+      } else if (lowerDesc.includes('списання')) {
+        cashOperations.push({
+          date,
+          type: 'WITHDRAWAL',
+          amountUah: -Math.abs(rawAmount),
+          currency,
+          description: 'Списання ГК',
+        });
+      } else {
+        cashOperations.push({
+          date,
+          type: 'DEPOSIT',
+          amountUah: Math.abs(rawAmount),
+          currency,
+          description: 'Зарахування ГК',
         });
       }
     }
@@ -256,6 +308,7 @@ export function parseIcuReportText(
     periodTo: periodMatch ? dmyToIsoDate(periodMatch[2]!) : undefined,
     trades,
     couponPayouts,
+    cashOperations,
     investmentLimitUah,
     remainingLimitUah,
   };
@@ -271,7 +324,9 @@ export async function parseIcuReportPdf(
 /**
  * Reconciles parsed ICU trades and coupons against existing FinCore OVDP data.
  * Deduplicates by (isin, quantity, |priceUah - price| < 0.02, date within +-3 days).
- * Detects likely reinvestments when a coupon payout occurred in the preceding 10 days.
+ * Runs a chronological 2-bucket cash ledger (couponPoolUah vs ownPoolUah) using
+ * Section 4 cash operations so partial reinvestments and bank withdrawals are
+ * attributed accurately.
  */
 export function reconcileIcuReport(
   parsed: IcuReportParseResult,
@@ -281,125 +336,264 @@ export function reconcileIcuReport(
 ): IcuReconciliationResult {
   const usedPurchaseIds = new Set<string>();
 
-  // Track available coupon cash pool by date for reinvestment detection
-  const couponPool = parsed.couponPayouts
-    .map((c) => ({ date: c.date, remainingUah: c.amountUah }))
-    .sort((a, b) => a.date.localeCompare(b.date));
-
   const buyTrades = parsed.trades
     .filter((t) => t.operation === 'BUY')
-    .sort((a, b) => a.execDate.localeCompare(b.execDate));
+    .map((trade, idx) => ({ trade, idx }))
+    .sort((a, b) => a.trade.execDate.localeCompare(b.trade.execDate) || a.idx - b.idx);
 
-  const reconciledTrades: IcuReconciledTrade[] = buyTrades.map((trade) => {
-    // 1. Exact duplicate check: same ISIN, same qty, date within +-3 days, price within 0.02
-    const exactMatch = existingPurchases.find(
-      (p) =>
-        !usedPurchaseIds.has(p.id) &&
-        p.isin === trade.isin &&
-        p.quantity === trade.quantity &&
-        Math.abs(p.priceUah - trade.priceUah) < 0.02 &&
-        Math.abs(diffDaysIso(p.purchaseDate, trade.execDate)) <= 3,
-    );
+  // Build chronological 2-bucket cash ledger events (COUPON -> DEPOSIT -> TRADE -> WITHDRAWAL)
+  type LedgerEvent =
+    | { date: string; priority: 0; seq: number; kind: 'COUPON'; amountUah: number; couponIdx: number }
+    | { date: string; priority: 1; seq: number; kind: 'DEPOSIT'; amountUah: number }
+    | { date: string; priority: 2; seq: number; kind: 'TRADE'; tradeIdx: number; totalUah: number }
+    | { date: string; priority: 3; seq: number; kind: 'WITHDRAWAL'; amountUah: number };
 
-    if (exactMatch) {
-      usedPurchaseIds.add(exactMatch.id);
-      return {
-        trade,
-        status: 'DUPLICATE',
-        existingPurchase: exactMatch,
-        suggestedReinvestment: exactMatch.isReinvestment,
-      };
+  const events: LedgerEvent[] = [];
+  let seq = 0;
+
+  const effectiveCashOps: IcuCashOperation[] =
+    parsed.cashOperations && parsed.cashOperations.length > 0
+      ? parsed.cashOperations
+      : parsed.couponPayouts.map((c) => ({
+          date: c.date,
+          type: 'COUPON' as const,
+          amountUah: c.amountUah,
+          currency: c.currency,
+          description: c.description,
+        }));
+
+  let couponOpCounter = 0;
+  for (const op of effectiveCashOps) {
+    if (op.currency !== 'UAH') {
+      continue;
     }
-
-    // 2. Price drift match: same ISIN, same qty, date within +-3 days, price differs >= 0.02
-    const driftMatch = existingPurchases.find(
-      (p) =>
-        !usedPurchaseIds.has(p.id) &&
-        p.isin === trade.isin &&
-        p.quantity === trade.quantity &&
-        Math.abs(diffDaysIso(p.purchaseDate, trade.execDate)) <= 3,
-    );
-
-    if (driftMatch) {
-      usedPurchaseIds.add(driftMatch.id);
-      return {
-        trade,
-        status: 'PRICE_DRIFT',
-        existingPurchase: driftMatch,
-        suggestedReinvestment: driftMatch.isReinvestment,
-      };
+    if (op.type === 'COUPON') {
+      events.push({
+        date: op.date,
+        priority: 0,
+        seq: seq++,
+        kind: 'COUPON',
+        amountUah: Math.abs(op.amountUah),
+        couponIdx: couponOpCounter++,
+      });
+    } else if (op.type === 'DEPOSIT') {
+      events.push({
+        date: op.date,
+        priority: 1,
+        seq: seq++,
+        kind: 'DEPOSIT',
+        amountUah: Math.abs(op.amountUah),
+      });
+    } else if (op.type === 'WITHDRAWAL') {
+      events.push({
+        date: op.date,
+        priority: 3,
+        seq: seq++,
+        kind: 'WITHDRAWAL',
+        amountUah: Math.abs(op.amountUah),
+      });
     }
+  }
 
-    // 3. Brand-new trade: check if coupon payout occurred within preceding 10 days with enough cash
-    let suggestedReinvestment = false;
-    let reinvestmentHint: string | undefined;
-
-    const eligibleCoupons = couponPool.filter((c) => {
-      const daysSince = diffDaysIso(trade.execDate, c.date);
-      return daysSince >= 0 && daysSince <= 10 && c.remainingUah > 0;
+  buyTrades.forEach((entry, tradeIdx) => {
+    events.push({
+      date: entry.trade.execDate,
+      priority: 2,
+      seq: seq++,
+      kind: 'TRADE',
+      tradeIdx,
+      totalUah: entry.trade.totalUah,
     });
-    const availableCouponCash = eligibleCoupons.reduce(
-      (sum, c) => sum + c.remainingUah,
-      0,
-    );
+  });
 
-    if (availableCouponCash >= trade.totalUah * 0.9) {
-      suggestedReinvestment = true;
-      reinvestmentHint = `Купон ${eligibleCoupons[0]!.date} (${Math.round(availableCouponCash)} ₴)`;
-      let toConsume = trade.totalUah;
-      for (const c of eligibleCoupons) {
-        const take = Math.min(c.remainingUah, toConsume);
-        c.remainingUah -= take;
-        toConsume -= take;
-        if (toConsume <= 0) {
-          break;
-        }
+  events.sort(
+    (a, b) =>
+      a.date.localeCompare(b.date) ||
+      a.priority - b.priority ||
+      a.seq - b.seq,
+  );
+
+  let couponPoolUah = ZERO;
+  let ownPoolUah = ZERO;
+  let lastCouponIdx: number | null = null;
+  const tradeFundingByIdx = new Map<
+    number,
+    { reinvestedUah: number; ownUah: number }
+  >();
+  const couponWithdrawalByIdx = new Map<number, Decimal>();
+
+  for (const ev of events) {
+    if (ev.kind === 'COUPON') {
+      couponPoolUah = couponPoolUah.plus(ev.amountUah);
+      lastCouponIdx = ev.couponIdx;
+    } else if (ev.kind === 'DEPOSIT') {
+      ownPoolUah = ownPoolUah.plus(ev.amountUah);
+    } else if (ev.kind === 'TRADE') {
+      const tradeTotal = new Decimal(ev.totalUah);
+      const reinv = Decimal.min(couponPoolUah, tradeTotal)
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      const clampedReinv = Decimal.max(ZERO, reinv);
+      const ownUsed = Decimal.max(ZERO, tradeTotal.minus(clampedReinv))
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      couponPoolUah = Decimal.max(ZERO, couponPoolUah.minus(clampedReinv));
+      ownPoolUah = Decimal.max(ZERO, ownPoolUah.minus(ownUsed));
+      tradeFundingByIdx.set(ev.tradeIdx, {
+        reinvestedUah: clampedReinv.toNumber(),
+        ownUah: ownUsed.toNumber(),
+      });
+    } else if (ev.kind === 'WITHDRAWAL') {
+      const wAbs = new Decimal(ev.amountUah);
+      const fromCoupon = Decimal.min(couponPoolUah, wAbs)
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      couponPoolUah = Decimal.max(ZERO, couponPoolUah.minus(fromCoupon));
+      const remainder = Decimal.max(ZERO, wAbs.minus(fromCoupon));
+      ownPoolUah = Decimal.max(ZERO, ownPoolUah.minus(remainder));
+      if (lastCouponIdx !== null && fromCoupon.gt(ZERO)) {
+        couponWithdrawalByIdx.set(
+          lastCouponIdx,
+          (couponWithdrawalByIdx.get(lastCouponIdx) ?? ZERO).plus(fromCoupon),
+        );
       }
     }
+  }
 
-    return {
-      trade,
-      status: 'NEW',
-      suggestedReinvestment,
-      reinvestmentHint,
-    };
-  });
+  const reconciledTrades: IcuReconciledTrade[] = buyTrades.map(
+    ({ trade }, tradeIdx) => {
+      const funding = tradeFundingByIdx.get(tradeIdx) ?? {
+        reinvestedUah: 0,
+        ownUah: trade.totalUah,
+      };
+      const suggestedReinvestedAmountUah = funding.reinvestedUah;
+      const suggestedOwnAmountUah = funding.ownUah;
+      const isFullReinvest =
+        suggestedReinvestedAmountUah >= trade.totalUah - 0.01 &&
+        trade.totalUah > 0;
+      const isMixed =
+        suggestedReinvestedAmountUah > 0.005 && suggestedOwnAmountUah > 0.005;
+
+      let reinvestmentHint: string | undefined;
+      if (isFullReinvest) {
+        reinvestmentHint = '100% з пулу купонів (Розд. 4)';
+      } else if (isMixed) {
+        reinvestmentHint = `Мікс: ${suggestedReinvestedAmountUah.toFixed(2)} ₴ купон + ${suggestedOwnAmountUah.toFixed(2)} ₴ власні`;
+      }
+
+      // 1. Exact duplicate check: same ISIN, same qty, date within +-3 days, price within 0.02
+      const exactMatch = existingPurchases.find(
+        (p) =>
+          !usedPurchaseIds.has(p.id) &&
+          p.isin === trade.isin &&
+          p.quantity === trade.quantity &&
+          Math.abs(p.priceUah - trade.priceUah) < 0.02 &&
+          Math.abs(diffDaysIso(p.purchaseDate, trade.execDate)) <= 3,
+      );
+
+      if (exactMatch) {
+        usedPurchaseIds.add(exactMatch.id);
+        const existingSplit = splitOvdpPurchaseFunding(exactMatch);
+        const fundingDrift =
+          Math.abs(existingSplit.reinvestedUah - suggestedReinvestedAmountUah) >=
+          0.01;
+        return {
+          trade,
+          status: 'DUPLICATE',
+          existingPurchase: exactMatch,
+          suggestedReinvestment: isFullReinvest,
+          suggestedReinvestedAmountUah,
+          suggestedOwnAmountUah,
+          fundingDrift,
+          reinvestmentHint,
+        };
+      }
+
+      // 2. Price drift match: same ISIN, same qty, date within +-3 days, price differs >= 0.02
+      const driftMatch = existingPurchases.find(
+        (p) =>
+          !usedPurchaseIds.has(p.id) &&
+          p.isin === trade.isin &&
+          p.quantity === trade.quantity &&
+          Math.abs(diffDaysIso(p.purchaseDate, trade.execDate)) <= 3,
+      );
+
+      if (driftMatch) {
+        usedPurchaseIds.add(driftMatch.id);
+        const existingSplit = splitOvdpPurchaseFunding(driftMatch);
+        const fundingDrift =
+          Math.abs(existingSplit.reinvestedUah - suggestedReinvestedAmountUah) >=
+          0.01;
+        return {
+          trade,
+          status: 'PRICE_DRIFT',
+          existingPurchase: driftMatch,
+          suggestedReinvestment: isFullReinvest,
+          suggestedReinvestedAmountUah,
+          suggestedOwnAmountUah,
+          fundingDrift,
+          reinvestmentHint,
+        };
+      }
+
+      // 3. Brand-new trade
+      return {
+        trade,
+        status: 'NEW',
+        suggestedReinvestment: isFullReinvest,
+        suggestedReinvestedAmountUah,
+        suggestedOwnAmountUah,
+        fundingDrift: false,
+        reinvestmentHint,
+      };
+    },
+  );
 
   // Match Section 4 coupon payouts to scheduled payouts in existingIssues
   const overrideMap = new Map(existingOverrides.map((o) => [o.key, o]));
-  const matchedCoupons: IcuMatchedCoupon[] = parsed.couponPayouts.map((payout) => {
-    let bestKey: OvdpPayoutKey | undefined;
-    let bestIsin: string | undefined;
-    let bestScheduleDate: string | undefined;
-    let bestDays = Number.POSITIVE_INFINITY;
+  const matchedCoupons: IcuMatchedCoupon[] = parsed.couponPayouts.map(
+    (payout, idx) => {
+      let bestKey: OvdpPayoutKey | undefined;
+      let bestIsin: string | undefined;
+      let bestScheduleDate: string | undefined;
+      let bestDays = Number.POSITIVE_INFINITY;
 
-    for (const issue of existingIssues) {
-      for (const item of issue.schedule) {
-        if (item.type !== 'COUPON') {
-          continue;
-        }
-        const days = Math.abs(diffDaysIso(payout.date, item.date));
-        if (days <= 5 && days < bestDays) {
-          bestDays = days;
-          bestKey = `${issue.isin}_${item.date}`;
-          bestIsin = issue.isin;
-          bestScheduleDate = item.date;
+      for (const issue of existingIssues) {
+        for (const item of issue.schedule) {
+          if (item.type !== 'COUPON') {
+            continue;
+          }
+          const days = Math.abs(diffDaysIso(payout.date, item.date));
+          if (days <= 5 && days < bestDays) {
+            bestDays = days;
+            bestKey = `${issue.isin}_${item.date}`;
+            bestIsin = issue.isin;
+            bestScheduleDate = item.date;
+          }
         }
       }
-    }
 
-    const alreadyConfirmed = Boolean(
-      bestKey && overrideMap.get(bestKey)?.receivedConfirmed,
-    );
+      const existingOv = bestKey ? overrideMap.get(bestKey) : undefined;
+      const alreadyConfirmed = Boolean(existingOv?.receivedConfirmed);
+      const withdrawnDec = couponWithdrawalByIdx.get(idx);
+      const suggestedWithdrawnUah =
+        withdrawnDec && withdrawnDec.gt(ZERO)
+          ? withdrawnDec.toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber()
+          : undefined;
+      const needsWithdrawalUpdate = Boolean(
+        bestKey &&
+          suggestedWithdrawnUah !== undefined &&
+          Math.abs((existingOv?.withdrawnUah ?? 0) - suggestedWithdrawnUah) >= 0.01,
+      );
 
-    return {
-      payout,
-      matchedKey: bestKey,
-      matchedIsin: bestIsin,
-      matchedScheduleDate: bestScheduleDate,
-      alreadyConfirmed,
-    };
-  });
+      return {
+        payout,
+        matchedKey: bestKey,
+        matchedIsin: bestIsin,
+        matchedScheduleDate: bestScheduleDate,
+        alreadyConfirmed,
+        suggestedWithdrawnUah,
+        needsWithdrawalUpdate,
+      };
+    },
+  );
 
   return {
     trades: reconciledTrades,

@@ -1,9 +1,11 @@
 import {
   Building2,
   Car,
+  Check,
   ChevronDown,
   ChevronRight,
   Edit3,
+  ExternalLink,
   Package,
   Plus,
   RefreshCw,
@@ -17,6 +19,16 @@ import type {
   PhysicalAsset,
   PhysicalAssetCategory,
 } from '../types/finance';
+import {
+  buildAutoRiaUrl,
+  buildLunStatUrl,
+  calcIndicativeDepreciatedValue,
+  calcPricePerSqmUsd,
+  calcRealEstateValueFromSqm,
+  findLunCityBenchmark,
+  LUN_BENCHMARK_REFERENCE_DATE,
+  LUN_CITY_BENCHMARKS,
+} from '../utils/assetValuation';
 import {
   createId,
   formatMoney,
@@ -77,6 +89,25 @@ function PhysicalAssetModal({
   const [areaSqm, setAreaSqm] = useState(
     initialAsset?.areaSqm !== undefined ? String(initialAsset.areaSqm) : '',
   );
+  const [city, setCity] = useState(initialAsset?.city ?? '');
+  const [pricePerSqmUsd, setPricePerSqmUsd] = useState(
+    initialAsset?.pricePerSqmUsd !== undefined
+      ? String(initialAsset.pricePerSqmUsd)
+      : '',
+  );
+  const [lunMarketType, setLunMarketType] = useState<'secondary' | 'primary'>(
+    'secondary',
+  );
+  const [carMake, setCarMake] = useState(initialAsset?.carMake ?? '');
+  const [carModel, setCarModel] = useState(initialAsset?.carModel ?? '');
+  const [carYear, setCarYear] = useState(
+    initialAsset?.carYear !== undefined ? String(initialAsset.carYear) : '',
+  );
+  const [mileageThousandsKm, setMileageThousandsKm] = useState(
+    initialAsset?.mileageKm !== undefined
+      ? String(Math.round((initialAsset.mileageKm / 1000) * 10) / 10)
+      : '',
+  );
   const [annualChangePct, setAnnualChangePct] = useState(
     initialAsset?.annualChangePct !== undefined
       ? String(initialAsset.annualChangePct)
@@ -92,6 +123,90 @@ function PhysicalAssetModal({
   const [error, setError] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
 
+  const selectedLunBenchmark = useMemo(
+    () => findLunCityBenchmark(city),
+    [city],
+  );
+
+  const lunUrl = useMemo(() => buildLunStatUrl(city), [city]);
+
+  const parsedCarYearForUrl = useMemo(() => {
+    const n = Number(carYear);
+    return Number.isInteger(n) && n >= 1970 && n <= 2035 ? n : undefined;
+  }, [carYear]);
+
+  const autoRiaUrl = useMemo(
+    () =>
+      buildAutoRiaUrl({
+        carMake,
+        carModel,
+        carYear: parsedCarYearForUrl,
+      }),
+    [carMake, carModel, parsedCarYearForUrl],
+  );
+
+  const depreciatedHintValue = useMemo(() => {
+    const hist = Number(historicalPrice.replace(',', '.'));
+    const pct = Number(annualChangePct.replace(',', '.'));
+    if (!Number.isFinite(hist) || hist <= 0 || !Number.isFinite(pct)) {
+      return null;
+    }
+    return calcIndicativeDepreciatedValue(hist, pct, purchaseDate);
+  }, [historicalPrice, annualChangePct, purchaseDate]);
+
+  const handleApplyLunBenchmark = () => {
+    if (!selectedLunBenchmark) {
+      return;
+    }
+    const benchmarkPrice =
+      lunMarketType === 'secondary'
+        ? selectedLunBenchmark.secondaryUsdPerSqm
+        : selectedLunBenchmark.primaryUsdPerSqm;
+    setPricePerSqmUsd(String(benchmarkPrice));
+    const parsedArea = Number(areaSqm.replace(',', '.'));
+    if (Number.isFinite(parsedArea) && parsedArea > 0) {
+      setValuationCurrency('USD');
+      setEstimatedValue(
+        String(calcRealEstateValueFromSqm(parsedArea, benchmarkPrice)),
+      );
+    }
+  };
+
+  const handlePricePerSqmChange = (val: string) => {
+    setPricePerSqmUsd(val);
+    const parsedSqmPrice = Number(val.replace(',', '.'));
+    const parsedArea = Number(areaSqm.replace(',', '.'));
+    if (
+      Number.isFinite(parsedSqmPrice) &&
+      parsedSqmPrice > 0 &&
+      Number.isFinite(parsedArea) &&
+      parsedArea > 0
+    ) {
+      setValuationCurrency('USD');
+      setEstimatedValue(
+        String(calcRealEstateValueFromSqm(parsedArea, parsedSqmPrice)),
+      );
+    }
+  };
+
+  const handleAreaChange = (val: string) => {
+    setAreaSqm(val);
+    const parsedArea = Number(val.replace(',', '.'));
+    const parsedSqmPrice = Number(pricePerSqmUsd.replace(',', '.'));
+    if (
+      category === 'REAL_ESTATE' &&
+      Number.isFinite(parsedArea) &&
+      parsedArea > 0 &&
+      Number.isFinite(parsedSqmPrice) &&
+      parsedSqmPrice > 0 &&
+      valuationCurrency === 'USD'
+    ) {
+      setEstimatedValue(
+        String(calcRealEstateValueFromSqm(parsedArea, parsedSqmPrice)),
+      );
+    }
+  };
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -104,6 +219,18 @@ function PhysicalAssetModal({
     const parsedArea = areaSqm.trim()
       ? Number(areaSqm.replace(',', '.'))
       : undefined;
+    const parsedPricePerSqm =
+      category === 'REAL_ESTATE' && pricePerSqmUsd.trim()
+        ? Number(pricePerSqmUsd.replace(',', '.'))
+        : undefined;
+    const parsedCarYear =
+      category === 'VEHICLE' && carYear.trim()
+        ? Number(carYear.trim())
+        : undefined;
+    const parsedMileageKm =
+      category === 'VEHICLE' && mileageThousandsKm.trim()
+        ? Math.round(Number(mileageThousandsKm.replace(',', '.')) * 1000)
+        : undefined;
     const parsedChange = annualChangePct.trim()
       ? Number(annualChangePct.replace(',', '.'))
       : undefined;
@@ -130,10 +257,41 @@ function PhysicalAssetModal({
       setError('Площа має бути числом більше 0.');
       return;
     }
+    if (
+      parsedPricePerSqm !== undefined &&
+      (!Number.isFinite(parsedPricePerSqm) || parsedPricePerSqm <= 0)
+    ) {
+      setError('Ціна за м² має бути числом більше 0.');
+      return;
+    }
+    if (
+      parsedCarYear !== undefined &&
+      (!Number.isInteger(parsedCarYear) ||
+        parsedCarYear < 1970 ||
+        parsedCarYear > 2035)
+    ) {
+      setError('Рік випуску авто має бути коректним цілим роком.');
+      return;
+    }
+    if (
+      parsedMileageKm !== undefined &&
+      (!Number.isFinite(parsedMileageKm) || parsedMileageKm < 0)
+    ) {
+      setError('Пробіг не може бути від’ємним.');
+      return;
+    }
     if (parsedChange !== undefined && !Number.isFinite(parsedChange)) {
       setError('Вкажіть коректний річний % зміни вартості.');
       return;
     }
+
+    const valueChanged =
+      !initialAsset ||
+      Math.abs(initialAsset.estimatedValue - parsedVal) > 0.001 ||
+      initialAsset.valuationCurrency !== valuationCurrency;
+    const nextValuationUpdatedAt = valueChanged
+      ? getTodayIsoDate()
+      : initialAsset?.valuationUpdatedAt;
 
     setIsSaving(true);
     try {
@@ -147,6 +305,16 @@ function PhysicalAssetModal({
         historicalCurrency:
           parsedHistoricalPrice !== undefined ? historicalCurrency : undefined,
         areaSqm: parsedArea,
+        city: category === 'REAL_ESTATE' ? city || undefined : undefined,
+        pricePerSqmUsd:
+          category === 'REAL_ESTATE' ? parsedPricePerSqm : undefined,
+        carMake:
+          category === 'VEHICLE' ? carMake.trim() || undefined : undefined,
+        carModel:
+          category === 'VEHICLE' ? carModel.trim() || undefined : undefined,
+        carYear: category === 'VEHICLE' ? parsedCarYear : undefined,
+        mileageKm: category === 'VEHICLE' ? parsedMileageKm : undefined,
+        valuationUpdatedAt: nextValuationUpdatedAt,
         annualChangePct: parsedChange,
         linkedLoanId: linkedLoanId || undefined,
         purchaseDate: purchaseDate || undefined,
@@ -306,21 +474,233 @@ function PhysicalAssetModal({
             </select>
           </label>
 
-          <div className="grid grid-cols-3 gap-2.5">
-            <label className="block">
-              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
-                Площа (м²)
-              </span>
-              <input
-                type="number"
-                step="any"
-                min="0"
-                placeholder="61"
-                value={areaSqm}
-                onChange={(e) => setAreaSqm(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white tabular-nums"
-              />
-            </label>
+          {/* Real Estate Market Valuation Helper (LUN) */}
+          {category === 'REAL_ESTATE' && (
+            <div className="space-y-2.5 rounded-xl border border-indigo-500/25 bg-indigo-500/6 p-3 dark:bg-indigo-500/10">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-indigo-900 dark:text-indigo-200">
+                  Орієнтир ринку (ЛУН · {LUN_BENCHMARK_REFERENCE_DATE})
+                </span>
+                <a
+                  href={lunUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-600 hover:underline dark:text-indigo-300"
+                >
+                  <span>Перевірити на ЛУН</span>
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2">
+                <label className="block">
+                  <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Місто
+                  </span>
+                  <select
+                    value={city}
+                    onChange={(e) => setCity(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                  >
+                    <option value="">Не обрано</option>
+                    {LUN_CITY_BENCHMARKS.map((c) => (
+                      <option key={c.id} value={c.nameUk}>
+                        {c.nameUk}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="block">
+                  <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Площа (м²)
+                  </span>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    placeholder="61"
+                    value={areaSqm}
+                    onChange={(e) => handleAreaChange(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white tabular-nums"
+                  />
+                </label>
+
+                <label className="block">
+                  <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Ціна за м² ($)
+                  </span>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    placeholder="1500"
+                    value={pricePerSqmUsd}
+                    onChange={(e) => handlePricePerSqmChange(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white tabular-nums"
+                  />
+                </label>
+              </div>
+
+              {selectedLunBenchmark && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px]">
+                  <div className="inline-flex rounded-lg bg-white/80 p-0.5 dark:bg-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => setLunMarketType('secondary')}
+                      className={`rounded-md px-2 py-0.5 font-medium transition tabular-nums ${
+                        lunMarketType === 'secondary'
+                          ? 'bg-indigo-600 text-white'
+                          : 'text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      Вторинний: ${selectedLunBenchmark.secondaryUsdPerSqm}/м²
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setLunMarketType('primary')}
+                      className={`rounded-md px-2 py-0.5 font-medium transition tabular-nums ${
+                        lunMarketType === 'primary'
+                          ? 'bg-indigo-600 text-white'
+                          : 'text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      Первинний: ${selectedLunBenchmark.primaryUsdPerSqm}/м²
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleApplyLunBenchmark}
+                    className="rounded-lg bg-indigo-600 px-2.5 py-1 font-semibold text-white transition hover:bg-indigo-500"
+                  >
+                    Підставити орієнтир ЛУН
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Vehicle Market Valuation Helper (AUTO.RIA) */}
+          {category === 'VEHICLE' && (
+            <div className="space-y-2.5 rounded-xl border border-sky-500/25 bg-sky-500/6 p-3 dark:bg-sky-500/10">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-sky-900 dark:text-sky-200">
+                  Параметри авто (AUTO.RIA)
+                </span>
+                <a
+                  href={autoRiaUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-sky-700 hover:underline dark:text-sky-300"
+                >
+                  <span>Середня ціна на AUTO.RIA</span>
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <label className="block">
+                  <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Марка
+                  </span>
+                  <input
+                    type="text"
+                    placeholder="Suzuki"
+                    value={carMake}
+                    onChange={(e) => setCarMake(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                  />
+                </label>
+
+                <label className="block">
+                  <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Модель
+                  </span>
+                  <input
+                    type="text"
+                    placeholder="Vitara"
+                    value={carModel}
+                    onChange={(e) => setCarModel(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                  />
+                </label>
+
+                <label className="block">
+                  <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Рік
+                  </span>
+                  <input
+                    type="number"
+                    step="1"
+                    min="1970"
+                    max="2035"
+                    placeholder="2023"
+                    value={carYear}
+                    onChange={(e) => setCarYear(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white tabular-nums"
+                  />
+                </label>
+
+                <label className="block">
+                  <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Пробіг (тис. км)
+                  </span>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    placeholder="45"
+                    value={mileageThousandsKm}
+                    onChange={(e) => setMileageThousandsKm(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white tabular-nums"
+                  />
+                </label>
+              </div>
+
+              {depreciatedHintValue !== null && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white/80 px-2.5 py-1.5 text-[11px] text-slate-700 dark:bg-slate-800/80 dark:text-slate-200 tabular-nums">
+                  <span>
+                    Орієнтир з амортизацією ({annualChangePct}%/рік):{' '}
+                    <strong>
+                      {formatMoney(depreciatedHintValue, historicalCurrency, 0)}
+                    </strong>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setValuationCurrency(historicalCurrency);
+                      setEstimatedValue(String(depreciatedHintValue));
+                    }}
+                    className="rounded-md bg-sky-600/15 px-2 py-0.5 font-semibold text-sky-700 hover:bg-sky-600/25 dark:text-sky-300"
+                  >
+                    Підставити
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div
+            className={`grid gap-2.5 ${
+              category === 'REAL_ESTATE' ? 'grid-cols-2' : 'grid-cols-3'
+            }`}
+          >
+            {category !== 'REAL_ESTATE' && (
+              <label className="block">
+                <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                  Площа (м²)
+                </span>
+                <input
+                  type="number"
+                  step="any"
+                  min="0"
+                  placeholder="61"
+                  value={areaSqm}
+                  onChange={(e) => setAreaSqm(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white tabular-nums"
+                />
+              </label>
+            )}
 
             <label className="block">
               <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
@@ -834,6 +1214,7 @@ export function PortfolioPage({ store, displayCurrency }: PortfolioPageProps) {
     refreshStockPrices,
     saveStockTransaction,
     bulkSaveStockTransactions,
+    savePhysicalAsset,
     deleteFxTransaction,
     deleteStockTransaction,
     deletePhysicalAsset,
@@ -844,7 +1225,33 @@ export function PortfolioPage({ store, displayCurrency }: PortfolioPageProps) {
   const [showAddModal, setShowAddModal] = useState(false);
   const [showAssetModal, setShowAssetModal] = useState(false);
   const [editingAsset, setEditingAsset] = useState<PhysicalAsset | null>(null);
+  const [quickPriceAssetId, setQuickPriceAssetId] = useState<string | null>(
+    null,
+  );
+  const [quickPriceValue, setQuickPriceValue] = useState('');
   const [isClosingStocks, setIsClosingStocks] = useState(false);
+
+  const handleSaveQuickPrice = async (asset: PhysicalAsset) => {
+    const parsed = Number(quickPriceValue.replace(',', '.'));
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      setQuickPriceAssetId(null);
+      return;
+    }
+    const nextPricePerSqm =
+      asset.category === 'REAL_ESTATE' &&
+      asset.valuationCurrency === 'USD' &&
+      asset.areaSqm &&
+      asset.areaSqm > 0
+        ? Math.round(parsed / asset.areaSqm)
+        : asset.pricePerSqmUsd;
+    await savePhysicalAsset({
+      ...asset,
+      estimatedValue: parsed,
+      pricePerSqmUsd: nextPricePerSqm,
+      valuationUpdatedAt: getTodayIsoDate(),
+    });
+    setQuickPriceAssetId(null);
+  };
 
   const handleClosePosition = async (
     ticker: string,
@@ -1234,6 +1641,25 @@ export function PortfolioPage({ store, displayCurrency }: PortfolioPageProps) {
                     : asset.category === 'VEHICLE'
                       ? Car
                       : Package;
+                const derivedSqmUsd =
+                  asset.category === 'REAL_ESTATE'
+                    ? (asset.pricePerSqmUsd ??
+                      calcPricePerSqmUsd(item.valueUsd, asset.areaSqm))
+                    : null;
+                const externalMarketUrl =
+                  asset.category === 'REAL_ESTATE'
+                    ? buildLunStatUrl(asset.city)
+                    : asset.category === 'VEHICLE'
+                      ? buildAutoRiaUrl({
+                          carMake: asset.carMake,
+                          carModel: asset.carModel,
+                          carYear: asset.carYear,
+                        })
+                      : null;
+                const externalMarketLabel =
+                  asset.category === 'REAL_ESTATE' ? 'ЛУН' : 'AUTO.RIA';
+                const isQuickEditingPrice = quickPriceAssetId === asset.id;
+
                 return (
                   <article
                     key={asset.id}
@@ -1252,11 +1678,40 @@ export function PortfolioPage({ store, displayCurrency }: PortfolioPageProps) {
                             <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
                               {ASSET_CATEGORY_LABELS[asset.category]}
                             </span>
-                          </div>
-                          <div className="mt-0.5 flex flex-wrap gap-x-3 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                            {asset.areaSqm !== undefined && (
-                              <span>{formatNumber(asset.areaSqm, 1)} м²</span>
+                            {asset.city && (
+                              <span className="rounded-md bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-indigo-700 dark:text-indigo-300">
+                                {asset.city}
+                              </span>
                             )}
+                          </div>
+                          <div className="mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                            {asset.category === 'REAL_ESTATE' &&
+                              asset.areaSqm !== undefined && (
+                                <span>{formatNumber(asset.areaSqm, 1)} м²</span>
+                              )}
+                            {derivedSqmUsd !== null && (
+                              <span className="font-medium text-slate-700 dark:text-slate-200">
+                                {formatMoney(derivedSqmUsd, 'USD', 0)}/м²
+                              </span>
+                            )}
+                            {asset.category === 'VEHICLE' &&
+                              (asset.carMake || asset.carModel) && (
+                                <span className="font-medium text-slate-700 dark:text-slate-200">
+                                  {[asset.carMake, asset.carModel]
+                                    .filter(Boolean)
+                                    .join(' ')}
+                                </span>
+                              )}
+                            {asset.category === 'VEHICLE' &&
+                              asset.carYear !== undefined && (
+                                <span>{asset.carYear} р.</span>
+                              )}
+                            {asset.category === 'VEHICLE' &&
+                              asset.mileageKm !== undefined && (
+                                <span>
+                                  {formatNumber(asset.mileageKm / 1000, 0)} тис. км
+                                </span>
+                              )}
                             {asset.annualChangePct !== undefined && (
                               <span>
                                 {formatPercent(asset.annualChangePct, 1, true)}/рік
@@ -1379,6 +1834,85 @@ export function PortfolioPage({ store, displayCurrency }: PortfolioPageProps) {
                         className="h-full rounded-full bg-emerald-500 transition-all"
                         style={{ width: `${item.equityPct}%` }}
                       />
+                    </div>
+
+                    {/* Valuation footer: last update date, quick price update, external market link */}
+                    <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                      <span>
+                        {asset.valuationUpdatedAt
+                          ? `Оцінка від ${formatShortDate(asset.valuationUpdatedAt)}`
+                          : 'Дата оцінки не вказана'}
+                      </span>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        {isQuickEditingPrice ? (
+                          <div className="inline-flex items-center gap-1">
+                            <input
+                              type="number"
+                              step="any"
+                              min="0"
+                              value={quickPriceValue}
+                              onChange={(e) => setQuickPriceValue(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  void handleSaveQuickPrice(asset);
+                                } else if (e.key === 'Escape') {
+                                  setQuickPriceAssetId(null);
+                                }
+                              }}
+                              aria-label="Нова оціночна вартість"
+                              className="w-24 rounded-lg border border-emerald-500 bg-white px-2 py-0.5 text-xs font-semibold text-slate-900 focus:outline-none dark:bg-slate-800 dark:text-white tabular-nums"
+                            />
+                            <span className="font-semibold">
+                              {asset.valuationCurrency === 'USD'
+                                ? '$'
+                                : asset.valuationCurrency === 'EUR'
+                                  ? '€'
+                                  : '₴'}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => void handleSaveQuickPrice(asset)}
+                              aria-label="Зберегти ціну"
+                              className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-emerald-600 text-white hover:bg-emerald-500"
+                            >
+                              <Check className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setQuickPriceAssetId(null)}
+                              aria-label="Скасувати"
+                              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setQuickPriceAssetId(asset.id);
+                              setQuickPriceValue(String(asset.estimatedValue));
+                            }}
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-0.5 font-medium text-slate-600 transition hover:border-emerald-500 hover:text-emerald-600 dark:border-slate-700 dark:text-slate-300 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                          >
+                            <RefreshCw className="h-3 w-3" />
+                            <span>Оновити ціну</span>
+                          </button>
+                        )}
+
+                        {externalMarketUrl && (
+                          <a
+                            href={externalMarketUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/25 bg-indigo-500/8 px-2 py-0.5 font-semibold text-indigo-700 transition hover:bg-indigo-500/15 dark:text-indigo-300"
+                          >
+                            <span>{externalMarketLabel}</span>
+                            <ExternalLink className="h-3 w-3" />
+                          </a>
+                        )}
+                      </div>
                     </div>
 
                     {asset.notes && (

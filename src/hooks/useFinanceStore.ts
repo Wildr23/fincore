@@ -15,6 +15,8 @@ import {
   importFromJson,
   mergeAppSettings,
   META_KEYS,
+  sanitizeDatabaseLoanPayments,
+  sanitizeUsdLoanPayments,
   saveAppSettings,
 } from '../db/database';
 import {
@@ -271,6 +273,11 @@ export function useFinanceStore(): FinanceStore {
       ),
     ]);
 
+    const { payments: sanitizedLoanPayments } = sanitizeUsdLoanPayments(
+      loans,
+      loanPayments,
+    );
+
     return {
       fxTransactions,
       stockTransactions,
@@ -278,7 +285,7 @@ export function useFinanceStore(): FinanceStore {
       ovdpPurchases,
       ovdpPayoutOverrides,
       loans,
-      loanPayments,
+      loanPayments: sanitizedLoanPayments,
       physicalAssets,
       bankTransactions,
       netWorthSnapshots,
@@ -298,6 +305,7 @@ export function useFinanceStore(): FinanceStore {
   );
 
   useEffect(() => {
+    void sanitizeDatabaseLoanPayments();
     void googleDriveSync.init();
   }, []);
 

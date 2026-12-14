@@ -315,17 +315,6 @@ export function Layout({
             );
           })}
         </nav>
-
-        <div className="border-t border-slate-200 p-3 dark:border-slate-800">
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            className="flex min-h-[44px] w-full items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-100"
-          >
-            <Settings className="h-5 w-5 shrink-0" />
-            <span>Налаштування</span>
-          </button>
-        </div>
       </aside>
 
       {/* Main Column */}

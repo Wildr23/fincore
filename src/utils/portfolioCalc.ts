@@ -288,6 +288,59 @@ export function calcStockHoldings(
   };
 }
 
+export type OvdpFundingMode = 'OWN' | 'MIXED' | 'REINVEST';
+
+export interface OvdpPurchaseFundingSplit {
+  totalUah: number;
+  reinvestedUah: number;
+  ownUah: number;
+  mode: OvdpFundingMode;
+}
+
+const FUNDING_EPSILON = new Decimal('0.005');
+
+/**
+ * Splits an OVDP purchase into own funds vs reinvested payout funds.
+ * Uses explicit reinvestedAmountUah when provided (clamped to [0, totalUah]);
+ * falls back to legacy boolean isReinvestment otherwise.
+ */
+export function splitOvdpPurchaseFunding(
+  purchase: OvdpPurchase,
+): OvdpPurchaseFundingSplit {
+  const total = new Decimal(purchase.priceUah).mul(purchase.quantity);
+  let reinv: Decimal;
+
+  if (
+    purchase.reinvestedAmountUah !== undefined &&
+    Number.isFinite(purchase.reinvestedAmountUah)
+  ) {
+    reinv = Decimal.min(
+      total,
+      Decimal.max(ZERO, new Decimal(purchase.reinvestedAmountUah)),
+    );
+  } else {
+    reinv = purchase.isReinvestment ? total : ZERO;
+  }
+
+  const own = Decimal.max(ZERO, total.minus(reinv));
+
+  let mode: OvdpFundingMode;
+  if (reinv.lte(FUNDING_EPSILON)) {
+    mode = 'OWN';
+  } else if (own.lte(FUNDING_EPSILON)) {
+    mode = 'REINVEST';
+  } else {
+    mode = 'MIXED';
+  }
+
+  return {
+    totalUah: total.toNumber(),
+    reinvestedUah: reinv.toNumber(),
+    ownUah: own.toNumber(),
+    mode,
+  };
+}
+
 export interface OvdpCalcOptions {
   currentUsdRate: number;
   ovdpSpread?: number;
@@ -308,6 +361,7 @@ export interface OvdpPayoutRow {
   appliedUsdRate: number;
   amountUsd: number;
   isPaid: boolean;
+  withdrawnUah: number;
 }
 
 export interface OvdpIssueSummary {
@@ -342,6 +396,8 @@ export interface OvdpPortfolioSummary {
   totalCostUsd: number;
   receivedPayoutsUah: number;
   receivedPayoutsUsd: number;
+  withdrawnPayoutsUah: number;
+  availableReinvestPoolUah: number;
   accruedInterestUah: number;
   currentMarketValueUah: number;
   currentMarketValueUsd: number;
@@ -391,6 +447,7 @@ export function calcOvdpPortfolio(
 
   let receivedPayoutsUah = ZERO;
   let receivedPayoutsUsd = ZERO;
+  let withdrawnPayoutsUah = ZERO;
   let futurePayoutsUah = ZERO;
   let futurePayoutsUsd = ZERO;
 
@@ -420,6 +477,10 @@ export function calcOvdpPortfolio(
       const amountUah = eligibleQty.mul(unitPayout);
 
       const isPaid = ov?.receivedConfirmed === true;
+      const withdrawnUah =
+        ov?.withdrawnUah !== undefined && Number.isFinite(ov.withdrawnUah)
+          ? Math.max(0, ov.withdrawnUah)
+          : 0;
       const appliedUsdRate =
         ov?.actualUsdRate !== undefined
           ? new Decimal(ov.actualUsdRate)
@@ -431,6 +492,9 @@ export function calcOvdpPortfolio(
       if (isPaid) {
         receivedPayoutsUah = receivedPayoutsUah.plus(amountUah);
         receivedPayoutsUsd = receivedPayoutsUsd.plus(amountUsd);
+        if (withdrawnUah > 0) {
+          withdrawnPayoutsUah = withdrawnPayoutsUah.plus(withdrawnUah);
+        }
         receivedByIsin.set(
           issue.isin,
           (receivedByIsin.get(issue.isin) ?? ZERO).plus(amountUah),
@@ -457,6 +521,7 @@ export function calcOvdpPortfolio(
         appliedUsdRate: appliedUsdRate.toNumber(),
         amountUsd: amountUsd.toNumber(),
         isPaid,
+        withdrawnUah,
       });
     }
   }
@@ -486,20 +551,31 @@ export function calcOvdpPortfolio(
 
   for (const p of purchases) {
     const qty = new Decimal(p.quantity);
-    const costUah = new Decimal(p.priceUah).mul(qty);
+    const split = splitOvdpPurchaseFunding(p);
+    const costUah = new Decimal(split.totalUah);
+    const ownPartUah = new Decimal(split.ownUah);
+    const reinvPartUah = new Decimal(split.reinvestedUah);
     const rate = new Decimal(p.usdRateAtPurchase);
-    const costUsd = rate.gt(ZERO) ? costUah.div(rate) : ZERO;
+    const ownPartUsd = rate.gt(ZERO) ? ownPartUah.div(rate) : ZERO;
+    const reinvPartUsd = rate.gt(ZERO) ? reinvPartUah.div(rate) : ZERO;
 
     qtyByIsin.set(p.isin, (qtyByIsin.get(p.isin) ?? ZERO).plus(qty));
 
-    if (p.isReinvestment) {
-      reinvestedUah = reinvestedUah.plus(costUah);
-      reinvestedUsd = reinvestedUsd.plus(costUsd);
-      reinvByIsin.set(p.isin, (reinvByIsin.get(p.isin) ?? ZERO).plus(costUah));
-    } else {
-      ownInvestedUah = ownInvestedUah.plus(costUah);
-      ownInvestedUsd = ownInvestedUsd.plus(costUsd);
-      ownByIsin.set(p.isin, (ownByIsin.get(p.isin) ?? ZERO).plus(costUah));
+    if (reinvPartUah.gt(ZERO)) {
+      reinvestedUah = reinvestedUah.plus(reinvPartUah);
+      reinvestedUsd = reinvestedUsd.plus(reinvPartUsd);
+      reinvByIsin.set(
+        p.isin,
+        (reinvByIsin.get(p.isin) ?? ZERO).plus(reinvPartUah),
+      );
+    }
+    if (ownPartUah.gt(ZERO)) {
+      ownInvestedUah = ownInvestedUah.plus(ownPartUah);
+      ownInvestedUsd = ownInvestedUsd.plus(ownPartUsd);
+      ownByIsin.set(
+        p.isin,
+        (ownByIsin.get(p.isin) ?? ZERO).plus(ownPartUah),
+      );
     }
 
     const issue = issueMap.get(p.isin);
@@ -509,6 +585,11 @@ export function calcOvdpPortfolio(
       totalUahYears = totalUahYears.plus(costUah.mul(years));
     }
   }
+
+  const availableReinvestPoolUah = Decimal.max(
+    ZERO,
+    receivedPayoutsUah.minus(reinvestedUah).minus(withdrawnPayoutsUah),
+  );
 
   const totalCostUah = ownInvestedUah.plus(reinvestedUah);
   const totalCostUsd = ownInvestedUsd.plus(reinvestedUsd);
@@ -648,6 +729,8 @@ export function calcOvdpPortfolio(
     totalCostUsd: totalCostUsd.toNumber(),
     receivedPayoutsUah: receivedPayoutsUah.toNumber(),
     receivedPayoutsUsd: receivedPayoutsUsd.toNumber(),
+    withdrawnPayoutsUah: withdrawnPayoutsUah.toNumber(),
+    availableReinvestPoolUah: availableReinvestPoolUah.toNumber(),
     accruedInterestUah: totalAccruedInterestUah.toNumber(),
     currentMarketValueUah: totalCurrentMarketValueUah.toNumber(),
     currentMarketValueUsd: totalCurrentMarketValueUsd.toNumber(),

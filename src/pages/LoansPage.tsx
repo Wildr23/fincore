@@ -1099,18 +1099,50 @@ export function LoansPage({ store, displayCurrency }: LoansPageProps) {
                   style={{ width: `${activeSummary.progressPct}%` }}
                 />
               </div>
-              <div className="mt-1.5 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+              <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                 <span>
                   Сплачено: {formatMoney(activeSummary.paidTotalUah, 'UAH', 0)}
+                  {isActiveUsdLoan &&
+                    ` (${formatMoney(activeSummary.paidTotalUsd, 'USD', 0)})`}
                 </span>
-                <span>
+                <span className="shrink-0">
                   Залишилось: {activeSummary.unpaidCount} плат.
                 </span>
               </div>
             </div>
 
-            {/* FX Devaluation Savings (UAH) OR FX Risk Badge (USD) */}
-            {isActiveUsdLoan ? (
+            {/* Closed Loan Summary OR FX Risk (USD) OR FX Devaluation Savings (UAH) */}
+            {activeSummary.unpaidCount === 0 ? (
+              <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/8 p-4 shadow-xs dark:bg-emerald-500/12">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold uppercase tracking-wide text-emerald-700 dark:text-emerald-300">
+                    Підсумок погашення
+                  </span>
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold text-emerald-800 dark:text-emerald-200">
+                    <CheckCircle2 className="h-3 w-3" />
+                    Погашено
+                  </span>
+                </div>
+                <div className="mt-2 text-2xl font-bold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                  {formatMoney(activeSummary.paidTotalUah, 'UAH', 0)}
+                </div>
+                <div className="mt-1 text-xs font-medium text-emerald-800/85 dark:text-emerald-200/85 tabular-nums">
+                  Фактично сплачено: {formatMoney(activeSummary.paidTotalUsd, 'USD', 0)}
+                </div>
+                <div className="mt-1 text-[11px] text-emerald-700/80 dark:text-emerald-300/80 tabular-nums">
+                  Сер. курс погашення:{' '}
+                  <strong>
+                    {formatRate(
+                      activeSummary.paidTotalUsd > 0
+                        ? activeSummary.paidTotalUah / activeSummary.paidTotalUsd
+                        : activeSummary.loan.baseUsdRate,
+                    )}{' '}
+                    ₴/$
+                  </strong>{' '}
+                  (база {formatRate(activeSummary.loan.baseUsdRate)})
+                </div>
+              </div>
+            ) : isActiveUsdLoan ? (
               <div className="rounded-2xl border border-amber-500/35 bg-amber-500/8 p-4 shadow-xs dark:bg-amber-500/12">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-semibold uppercase tracking-wide text-amber-800 dark:text-amber-300">

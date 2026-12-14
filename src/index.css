@@ -55,8 +55,7 @@
     overflow-x: clip;
   }
 
-  .recharts-responsive-container,
-  .recharts-wrapper {
+  .recharts-responsive-container {
     min-width: 0;
     max-width: 100%;
   }

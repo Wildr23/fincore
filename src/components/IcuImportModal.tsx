@@ -30,12 +30,14 @@ export function IcuImportModal({ store, onClose }: IcuImportModalProps) {
   const [reconciliation, setReconciliation] =
     useState<IcuReconciliationResult | null>(null);
 
-  // Per-new-trade reinvestment toggle overrides (keyed by orderNumber)
-  const [reinvestOverrides, setReinvestOverrides] = useState<
-    Record<string, boolean>
+  // Per-new-trade reinvested amount overrides in UAH (keyed by orderNumber)
+  const [reinvestAmountOverrides, setReinvestAmountOverrides] = useState<
+    Record<string, string>
   >({});
   // Optional mode: reconcile legacy Excel prices with official ICU report prices
   const [reconcilePrices, setReconcilePrices] = useState(false);
+  // Optional mode: reconcile historical own/reinvest splits & coupon withdrawals from Section 4
+  const [reconcileFunding, setReconcileFunding] = useState(false);
   const [confirmCoupons, setConfirmCoupons] = useState(true);
   const [importProgress, setImportProgress] = useState<string | null>(null);
 
@@ -56,13 +58,14 @@ export function IcuImportModal({ store, onClose }: IcuImportModalProps) {
         store.ovdpPayoutOverrides,
       );
       setReconciliation(rec);
-      const initReinvest: Record<string, boolean> = {};
+      const initReinvest: Record<string, string> = {};
       for (const item of rec.trades) {
         if (item.status === 'NEW') {
-          initReinvest[item.trade.orderNumber] = item.suggestedReinvestment;
+          initReinvest[item.trade.orderNumber] =
+            item.suggestedReinvestedAmountUah.toFixed(2);
         }
       }
-      setReinvestOverrides(initReinvest);
+      setReinvestAmountOverrides(initReinvest);
     } catch (err) {
       setError(
         err instanceof Error
@@ -81,7 +84,9 @@ export function IcuImportModal({ store, onClose }: IcuImportModalProps) {
         newTrades: [],
         duplicates: [],
         priceDrifts: [],
+        fundingDrifts: [],
         unconfirmedCoupons: [],
+        withdrawalUpdates: [],
       };
     }
     return {
@@ -90,8 +95,14 @@ export function IcuImportModal({ store, onClose }: IcuImportModalProps) {
       priceDrifts: reconciliation.trades.filter(
         (t) => t.status === 'PRICE_DRIFT',
       ),
+      fundingDrifts: reconciliation.trades.filter(
+        (t) => t.status !== 'NEW' && t.fundingDrift && t.existingPurchase,
+      ),
       unconfirmedCoupons: reconciliation.coupons.filter(
         (c) => c.matchedKey && !c.alreadyConfirmed,
+      ),
+      withdrawalUpdates: reconciliation.coupons.filter(
+        (c) => c.matchedKey && c.needsWithdrawalUpdate,
       ),
     };
   }, [reconciliation]);
@@ -103,8 +114,19 @@ export function IcuImportModal({ store, onClose }: IcuImportModalProps) {
     setIsImporting(true);
     setError(null);
 
+    const buildFundingFields = (totalUah: number, reinvestedUah: number) => {
+      const clamped = Math.round(Math.min(totalUah, Math.max(0, reinvestedUah)) * 100) / 100;
+      if (clamped <= 0.005) {
+        return { isReinvestment: false, reinvestedAmountUah: undefined as number | undefined };
+      }
+      if (totalUah - clamped <= 0.005) {
+        return { isReinvestment: true, reinvestedAmountUah: undefined as number | undefined };
+      }
+      return { isReinvestment: false, reinvestedAmountUah: clamped };
+    };
+
     try {
-      const purchasesToSave: OvdpPurchase[] = [];
+      const purchasesById = new Map<string, OvdpPurchase>();
 
       // 1. Brand-new trades: auto-fetch historical NBU USD rate for execDate
       const rateCache = new Map<string, number>();
@@ -125,13 +147,23 @@ export function IcuImportModal({ store, onClose }: IcuImportModalProps) {
           rateCache.set(execDate, usdRate);
         }
 
-        purchasesToSave.push({
-          id: createId('ovdp'),
+        const rawOverride = reinvestAmountOverrides[item.trade.orderNumber];
+        const parsedOverride =
+          rawOverride !== undefined ? Number(rawOverride.replace(',', '.')) : NaN;
+        const chosenReinv = Number.isFinite(parsedOverride)
+          ? parsedOverride
+          : item.suggestedReinvestedAmountUah;
+        const funding = buildFundingFields(item.trade.totalUah, chosenReinv);
+
+        const newId = createId('ovdp');
+        purchasesById.set(newId, {
+          id: newId,
           purchaseDate: execDate,
           isin: item.trade.isin,
-          isReinvestment:
-            reinvestOverrides[item.trade.orderNumber] ??
-            item.suggestedReinvestment,
+          isReinvestment: funding.isReinvestment,
+          ...(funding.reinvestedAmountUah !== undefined
+            ? { reinvestedAmountUah: funding.reinvestedAmountUah }
+            : {}),
           priceUah: item.trade.priceUah,
           quantity: item.trade.quantity,
           usdRateAtPurchase: usdRate,
@@ -144,45 +176,91 @@ export function IcuImportModal({ store, onClose }: IcuImportModalProps) {
           if (!item.existingPurchase) {
             continue;
           }
-          purchasesToSave.push({
-            ...item.existingPurchase,
+          const current =
+            purchasesById.get(item.existingPurchase.id) ?? item.existingPurchase;
+          purchasesById.set(current.id, {
+            ...current,
             priceUah: item.trade.priceUah,
           });
         }
       }
 
+      // 3. Optional historical own/reinvest split reconciliation from Section 4
+      if (reconcileFunding) {
+        for (const item of stats.fundingDrifts) {
+          if (!item.existingPurchase) {
+            continue;
+          }
+          const current =
+            purchasesById.get(item.existingPurchase.id) ?? item.existingPurchase;
+          const baseTotal = current.priceUah * current.quantity;
+          const funding = buildFundingFields(
+            baseTotal,
+            item.suggestedReinvestedAmountUah,
+          );
+          const updated: OvdpPurchase = {
+            ...current,
+            isReinvestment: funding.isReinvestment,
+          };
+          if (funding.reinvestedAmountUah !== undefined) {
+            updated.reinvestedAmountUah = funding.reinvestedAmountUah;
+          } else {
+            delete updated.reinvestedAmountUah;
+          }
+          purchasesById.set(current.id, updated);
+        }
+      }
+
+      const purchasesToSave = Array.from(purchasesById.values());
       if (purchasesToSave.length > 0) {
         setImportProgress('Збереження купівель ОВДП…');
         await store.bulkSaveOvdpPurchases(purchasesToSave);
       }
 
-      // 3. Auto-confirm matched Section 4 coupons
-      if (confirmCoupons && stats.unconfirmedCoupons.length > 0) {
-        setImportProgress('Підтвердження купонних виплат…');
+      // 4. Auto-confirm matched Section 4 coupons & persist withdrawals
+      const shouldUpdateOverrides =
+        (confirmCoupons && stats.unconfirmedCoupons.length > 0) ||
+        (reconcileFunding && stats.withdrawalUpdates.length > 0);
+      if (shouldUpdateOverrides) {
+        setImportProgress('Оновлення купонних виплат…');
         const existingMap = new Map(
           store.ovdpPayoutOverrides.map((ov) => [ov.key, ov]),
         );
-        const overridesToSave: OvdpPayoutOverride[] = [];
+        const overridesByKey = new Map<string, OvdpPayoutOverride>();
 
-        for (const c of stats.unconfirmedCoupons) {
+        for (const c of reconciliation.coupons) {
           if (!c.matchedKey) {
             continue;
           }
+          const needsConfirm = confirmCoupons && !c.alreadyConfirmed;
+          const needsWithdrawal =
+            (confirmCoupons || reconcileFunding) && c.needsWithdrawalUpdate;
+          if (!needsConfirm && !needsWithdrawal) {
+            continue;
+          }
           const existing = existingMap.get(c.matchedKey);
-          overridesToSave.push({
+          const nextWithdrawn =
+            c.suggestedWithdrawnUah !== undefined
+              ? c.suggestedWithdrawnUah
+              : existing?.withdrawnUah;
+          overridesByKey.set(c.matchedKey, {
             key: c.matchedKey,
             qtyOverride: existing?.qtyOverride,
             actualUsdRate: existing?.actualUsdRate,
-            receivedConfirmed: true,
+            receivedConfirmed: needsConfirm
+              ? true
+              : existing?.receivedConfirmed,
+            ...(nextWithdrawn !== undefined ? { withdrawnUah: nextWithdrawn } : {}),
           });
         }
 
+        const overridesToSave = Array.from(overridesByKey.values());
         if (overridesToSave.length > 0) {
           await store.bulkSaveOvdpPayoutOverrides(overridesToSave);
         }
       }
 
-      // 4. Persist Section 6 ICU investment limit
+      // 5. Persist Section 6 ICU investment limit
       if (reconciliation.remainingLimitUah !== undefined) {
         await store.updateSettings({
           icuInvestmentLimitUah: reconciliation.remainingLimitUah,
@@ -206,6 +284,8 @@ export function IcuImportModal({ store, onClose }: IcuImportModalProps) {
     reconciliation !== null &&
     (stats.newTrades.length > 0 ||
       (reconcilePrices && stats.priceDrifts.length > 0) ||
+      (reconcileFunding &&
+        (stats.fundingDrifts.length > 0 || stats.withdrawalUpdates.length > 0)) ||
       (confirmCoupons && stats.unconfirmedCoupons.length > 0) ||
       reconciliation.remainingLimitUah !== undefined);
 
@@ -330,13 +410,21 @@ export function IcuImportModal({ store, onClose }: IcuImportModalProps) {
             {stats.newTrades.length > 0 && (
               <div className="rounded-xl border border-slate-200 dark:border-slate-800">
                 <div className="border-b border-slate-200 bg-slate-50/80 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:border-slate-800 dark:bg-slate-800/60 dark:text-slate-200">
-                  Нові угоди купівлі ОВДП (перевірте прапорець «Реінвест»)
+                  Нові угоди купівлі ОВДП (перевірте суму реінвестування)
                 </div>
-                <div className="max-h-56 divide-y divide-slate-100 overflow-y-auto dark:divide-slate-800">
+                <div className="max-h-60 divide-y divide-slate-100 overflow-y-auto dark:divide-slate-800">
                   {stats.newTrades.map((item) => {
-                    const isReinv =
-                      reinvestOverrides[item.trade.orderNumber] ??
-                      item.suggestedReinvestment;
+                    const rawVal =
+                      reinvestAmountOverrides[item.trade.orderNumber] ??
+                      item.suggestedReinvestedAmountUah.toFixed(2);
+                    const parsedVal = Number(rawVal.replace(',', '.'));
+                    const safeReinv = Number.isFinite(parsedVal)
+                      ? Math.min(item.trade.totalUah, Math.max(0, parsedVal))
+                      : 0;
+                    const ownRemainder = Math.max(
+                      0,
+                      item.trade.totalUah - safeReinv,
+                    );
                     return (
                       <div
                         key={item.trade.orderNumber}
@@ -347,10 +435,14 @@ export function IcuImportModal({ store, onClose }: IcuImportModalProps) {
                             {item.trade.isin} · {item.trade.quantity} шт ×{' '}
                             {formatMoney(item.trade.priceUah, 'UAH', 2)}
                           </div>
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                             {formatShortDate(item.trade.execDate)} · Разом:{' '}
-                            <span className="font-medium text-slate-700 dark:text-slate-200 tabular-nums">
+                            <span className="font-medium text-slate-700 dark:text-slate-200">
                               {formatMoney(item.trade.totalUah, 'UAH', 2)}
+                            </span>
+                            {' · '}Власні:{' '}
+                            <span className="font-medium text-slate-700 dark:text-slate-200">
+                              {formatMoney(ownRemainder, 'UAH', 2)}
                             </span>
                             {item.reinvestmentHint && (
                               <span className="ml-1.5 text-emerald-600 dark:text-emerald-400">
@@ -359,24 +451,100 @@ export function IcuImportModal({ store, onClose }: IcuImportModalProps) {
                             )}
                           </div>
                         </div>
-                        <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
-                          <input
-                            type="checkbox"
-                            checked={isReinv}
-                            onChange={(e) =>
-                              setReinvestOverrides((prev) => ({
+                        <div className="flex items-center gap-1.5">
+                          <label className="inline-flex items-center gap-1 text-[11px] text-slate-600 dark:text-slate-300">
+                            <span>Реінв. ₴:</span>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              max={item.trade.totalUah}
+                              value={rawVal}
+                              onChange={(e) =>
+                                setReinvestAmountOverrides((prev) => ({
+                                  ...prev,
+                                  [item.trade.orderNumber]: e.target.value,
+                                }))
+                              }
+                              className="w-24 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-semibold text-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white tabular-nums"
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setReinvestAmountOverrides((prev) => ({
                                 ...prev,
-                                [item.trade.orderNumber]: e.target.checked,
+                                [item.trade.orderNumber]:
+                                  safeReinv >= item.trade.totalUah - 0.01
+                                    ? '0.00'
+                                    : item.trade.totalUah.toFixed(2),
                               }))
                             }
-                            className="h-3.5 w-3.5 rounded accent-emerald-600"
-                          />
-                          <span>Реінвест</span>
-                        </label>
+                            className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[10px] font-semibold text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                          >
+                            {safeReinv >= item.trade.totalUah - 0.01 ? '0%' : '100%'}
+                          </button>
+                        </div>
                       </div>
                     );
                   })}
                 </div>
+              </div>
+            )}
+
+            {/* Historical Funding Split Reconciliation Option */}
+            {(stats.fundingDrifts.length > 0 ||
+              stats.withdrawalUpdates.length > 0) && (
+              <div className="rounded-xl border border-indigo-500/30 bg-indigo-500/10 p-3.5">
+                <label className="flex cursor-pointer items-start gap-2.5">
+                  <input
+                    type="checkbox"
+                    checked={reconcileFunding}
+                    onChange={(e) => setReconcileFunding(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded accent-indigo-600"
+                  />
+                  <div className="text-xs">
+                    <div className="font-semibold text-indigo-900 dark:text-indigo-200">
+                      Узгодити розподіл власні/реінвест для наявних купівель за
+                      Розділом 4 ICU ({stats.fundingDrifts.length} угод
+                      {stats.withdrawalUpdates.length > 0
+                        ? ` + ${stats.withdrawalUpdates.length} виведень`
+                        : ''}
+                      )
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-indigo-800/85 dark:text-indigo-300/85">
+                      Перераховує часткове реінвестування купонних залишків та
+                      списання ГК на банк хронологічно за Розділом 4 звіту.
+                    </p>
+                  </div>
+                </label>
+                {reconcileFunding && stats.fundingDrifts.length > 0 && (
+                  <div className="mt-2.5 max-h-32 space-y-1 overflow-y-auto border-t border-indigo-500/20 pt-2 text-[11px] text-indigo-950 dark:text-indigo-200 tabular-nums">
+                    {stats.fundingDrifts.map((item) => (
+                      <div
+                        key={item.trade.orderNumber}
+                        className="flex items-center justify-between gap-2"
+                      >
+                        <span>
+                          {formatShortDate(item.trade.execDate)} ·{' '}
+                          {item.trade.isin} ({item.trade.quantity} шт)
+                        </span>
+                        <span>
+                          Реінв.:{' '}
+                          <strong>
+                            {formatMoney(
+                              item.suggestedReinvestedAmountUah,
+                              'UAH',
+                              2,
+                            )}
+                          </strong>{' '}
+                          / Власні:{' '}
+                          {formatMoney(item.suggestedOwnAmountUah, 'UAH', 2)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 
@@ -448,6 +616,8 @@ export function IcuImportModal({ store, onClose }: IcuImportModalProps) {
 
             {stats.newTrades.length === 0 &&
               stats.priceDrifts.length === 0 &&
+              stats.fundingDrifts.length === 0 &&
+              stats.withdrawalUpdates.length === 0 &&
               stats.unconfirmedCoupons.length === 0 && (
                 <div className="flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-300">
                   <CheckCircle2 className="h-4 w-4 shrink-0" />

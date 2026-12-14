@@ -688,62 +688,76 @@ export function OverviewPage({ store, displayCurrency }: OverviewPageProps) {
               </p>
             </div>
           ) : (
-            <div className="mt-4 h-[290px] w-full min-w-0 max-w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart
-                  data={chartData}
-                  margin={{ top: 10, right: 12, left: 0, bottom: 0 }}
-                >
-                  <defs>
-                    <linearGradient id="nwGradient" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#10b981" stopOpacity={0.35} />
-                      <stop offset="95%" stopColor="#10b981" stopOpacity={0.0} />
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid
-                    strokeDasharray="3 3"
-                    stroke="rgba(148,163,184,0.2)"
-                  />
-                  <XAxis
-                    dataKey="label"
-                    tick={{ fontSize: 11, fill: '#94a3b8' }}
-                    tickLine={false}
-                    axisLine={false}
-                  />
-                  <YAxis
-                    tick={{ fontSize: 11, fill: '#94a3b8' }}
-                    tickLine={false}
-                    axisLine={false}
-                    width={76}
-                    tickFormatter={(v: number) =>
-                      formatCompactMoney(v, displayCurrency)
-                    }
-                  />
-                  <Tooltip
-                    formatter={(value) => [
-                      formatMoney(Number(value ?? 0), displayCurrency),
-                      'Чистий капітал',
-                    ]}
-                    contentStyle={{
-                      backgroundColor: 'rgba(15, 23, 42, 0.94)',
-                      border: '1px solid rgba(51, 65, 85, 0.8)',
-                      borderRadius: '12px',
-                      color: '#f8fafc',
-                      fontSize: '12px',
-                    }}
-                  />
-                  <Area
-                    type="monotone"
-                    dataKey="netWorth"
-                    stroke="#10b981"
-                    strokeWidth={2.5}
-                    fill="url(#nwGradient)"
-                    dot={{ r: 3, fill: '#10b981' }}
-                    activeDot={{ r: 5 }}
-                  />
-                </AreaChart>
-              </ResponsiveContainer>
-            </div>
+            <>
+              <div className="mt-4 h-[290px] w-full min-w-0 max-w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <AreaChart
+                    data={chartData}
+                    margin={{ top: 10, right: 12, left: 0, bottom: 0 }}
+                  >
+                    <defs>
+                      <linearGradient id="nwGradient" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="5%" stopColor="#10b981" stopOpacity={0.35} />
+                        <stop offset="95%" stopColor="#10b981" stopOpacity={0.0} />
+                      </linearGradient>
+                    </defs>
+                    <CartesianGrid
+                      strokeDasharray="3 3"
+                      stroke="rgba(148,163,184,0.2)"
+                    />
+                    <XAxis
+                      dataKey="label"
+                      tick={{ fontSize: 11, fill: '#94a3b8' }}
+                      tickLine={false}
+                      axisLine={false}
+                      padding={
+                        chartData.length === 1 ? { left: 24, right: 24 } : undefined
+                      }
+                    />
+                    <YAxis
+                      tick={{ fontSize: 11, fill: '#94a3b8' }}
+                      tickLine={false}
+                      axisLine={false}
+                      width={76}
+                      tickFormatter={(v: number) =>
+                        formatCompactMoney(v, displayCurrency)
+                      }
+                    />
+                    <Tooltip
+                      formatter={(value) => [
+                        formatMoney(Number(value ?? 0), displayCurrency),
+                        'Чистий капітал',
+                      ]}
+                      contentStyle={{
+                        backgroundColor: 'rgba(15, 23, 42, 0.94)',
+                        border: '1px solid rgba(51, 65, 85, 0.8)',
+                        borderRadius: '12px',
+                        color: '#f8fafc',
+                        fontSize: '12px',
+                      }}
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey="netWorth"
+                      stroke="#10b981"
+                      strokeWidth={2.5}
+                      fill="url(#nwGradient)"
+                      dot={
+                        chartData.length === 1
+                          ? { r: 6, fill: '#10b981', stroke: '#ffffff', strokeWidth: 2 }
+                          : { r: 3, fill: '#10b981' }
+                      }
+                      activeDot={{ r: 6 }}
+                    />
+                  </AreaChart>
+                </ResponsiveContainer>
+              </div>
+              {chartData.length === 1 && (
+                <p className="mt-2 text-center text-xs text-slate-500 dark:text-slate-400">
+                  Зафіксовано 1 знімок ({chartData[0]!.label}). Для побудови лінії тренду потрібно щонайменше 2 знімки.
+                </p>
+              )}
+            </>
           )}
         </section>
       </div>

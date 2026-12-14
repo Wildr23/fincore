@@ -13,7 +13,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { IcuImportModal } from '../components/IcuImportModal';
 import type { FinanceStore } from '../hooks/useFinanceStore';
 import type {
@@ -32,7 +32,11 @@ import {
   type DisplayCurrency,
 } from '../utils/format';
 import { getTodayIsoDate } from '../utils/loanCalc';
-import type { OvdpPayoutRow } from '../utils/portfolioCalc';
+import {
+  splitOvdpPurchaseFunding,
+  type OvdpFundingMode,
+  type OvdpPayoutRow,
+} from '../utils/portfolioCalc';
 
 export interface OvdpPageProps {
   store: FinanceStore;
@@ -46,7 +50,9 @@ interface PurchaseDraft {
   existingId?: string;
   purchaseDate: string;
   isin: string;
-  isReinvestment: boolean;
+  fundingMode: OvdpFundingMode;
+  reinvestedAmountUah?: number;
+  originalReinvestedUah?: number;
   priceUah: string;
   quantity: string;
   usdRateAtPurchase: string;
@@ -59,15 +65,49 @@ interface PurchaseModalProps {
   onClose: () => void;
 }
 
+function round2(val: number): number {
+  return Math.round(val * 100) / 100;
+}
+
 function OvdpPurchaseModal({ store, draft, onClose }: PurchaseModalProps) {
   const [purchaseDate, setPurchaseDate] = useState(draft.purchaseDate);
   const [isin, setIsin] = useState(draft.isin);
-  const [isReinvestment, setIsReinvestment] = useState(draft.isReinvestment);
+  const [fundingMode, setFundingMode] = useState<OvdpFundingMode>(
+    draft.fundingMode,
+  );
   const [priceUah, setPriceUah] = useState(draft.priceUah);
   const [quantity, setQuantity] = useState(draft.quantity);
   const [usdRateAtPurchase, setUsdRateAtPurchase] = useState(
     draft.usdRateAtPurchase,
   );
+
+  const initialTotal = useMemo(() => {
+    const p = Number(draft.priceUah.replace(',', '.'));
+    const q = Number(draft.quantity.replace(',', '.'));
+    return Number.isFinite(p) && Number.isFinite(q) && p > 0 && q > 0
+      ? round2(p * q)
+      : 0;
+  }, [draft.priceUah, draft.quantity]);
+
+  const [reinvestedInput, setReinvestedInput] = useState<string>(() => {
+    if (draft.reinvestedAmountUah !== undefined) {
+      return draft.reinvestedAmountUah.toFixed(2);
+    }
+    if (draft.fundingMode === 'REINVEST' && initialTotal > 0) {
+      return initialTotal.toFixed(2);
+    }
+    return '0.00';
+  });
+  const [ownInput, setOwnInput] = useState<string>(() => {
+    const reinv =
+      draft.reinvestedAmountUah !== undefined
+        ? draft.reinvestedAmountUah
+        : draft.fundingMode === 'REINVEST'
+          ? initialTotal
+          : 0;
+    return Math.max(0, round2(initialTotal - reinv)).toFixed(2);
+  });
+
   const [isFetchingRate, setIsFetchingRate] = useState(false);
   const [rateHint, setRateHint] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -82,7 +122,7 @@ function OvdpPurchaseModal({ store, draft, onClose }: PurchaseModalProps) {
     const p = Number(priceUah.replace(',', '.'));
     const q = Number(quantity.replace(',', '.'));
     return Number.isFinite(p) && Number.isFinite(q) && p > 0 && q > 0
-      ? p * q
+      ? round2(p * q)
       : 0;
   }, [priceUah, quantity]);
 
@@ -92,6 +132,109 @@ function OvdpPurchaseModal({ store, draft, onClose }: PurchaseModalProps) {
       ? totalCostUah / r
       : 0;
   }, [totalCostUah, usdRateAtPurchase]);
+
+  // Add back the edited purchase's own reinvested amount when editing
+  const effectiveAvailablePoolUah = useMemo(
+    () =>
+      round2(
+        Math.max(
+          0,
+          store.ovdpSummary.availableReinvestPoolUah +
+            (draft.originalReinvestedUah ?? 0),
+        ),
+      ),
+    [store.ovdpSummary.availableReinvestPoolUah, draft.originalReinvestedUah],
+  );
+
+  const syncLinkedSplitForNewTotal = (nextTotal: number) => {
+    const parsedReinv = Number(reinvestedInput.replace(',', '.'));
+    const safeReinv = Number.isFinite(parsedReinv)
+      ? round2(Math.min(nextTotal, Math.max(0, parsedReinv)))
+      : 0;
+    setReinvestedInput(safeReinv.toFixed(2));
+    setOwnInput(Math.max(0, round2(nextTotal - safeReinv)).toFixed(2));
+  };
+
+  const handlePriceChange = (val: string) => {
+    setPriceUah(val);
+    const p = Number(val.replace(',', '.'));
+    const q = Number(quantity.replace(',', '.'));
+    if (Number.isFinite(p) && Number.isFinite(q) && p > 0 && q > 0) {
+      syncLinkedSplitForNewTotal(round2(p * q));
+    }
+  };
+
+  const handleQuantityChange = (val: string) => {
+    setQuantity(val);
+    const p = Number(priceUah.replace(',', '.'));
+    const q = Number(val.replace(',', '.'));
+    if (Number.isFinite(p) && Number.isFinite(q) && p > 0 && q > 0) {
+      syncLinkedSplitForNewTotal(round2(p * q));
+    }
+  };
+
+  const handleReinvestedInputChange = (val: string) => {
+    setReinvestedInput(val);
+    const parsed = Number(val.replace(',', '.'));
+    if (Number.isFinite(parsed) && totalCostUah > 0) {
+      const clamped = round2(Math.min(totalCostUah, Math.max(0, parsed)));
+      setOwnInput(Math.max(0, round2(totalCostUah - clamped)).toFixed(2));
+    }
+  };
+
+  const handleOwnInputChange = (val: string) => {
+    setOwnInput(val);
+    const parsed = Number(val.replace(',', '.'));
+    if (Number.isFinite(parsed) && totalCostUah > 0) {
+      const clamped = round2(Math.min(totalCostUah, Math.max(0, parsed)));
+      setReinvestedInput(Math.max(0, round2(totalCostUah - clamped)).toFixed(2));
+    }
+  };
+
+  const handleModeChange = (nextMode: OvdpFundingMode) => {
+    setFundingMode(nextMode);
+    if (nextMode === 'OWN') {
+      setReinvestedInput('0.00');
+      setOwnInput(totalCostUah.toFixed(2));
+    } else if (nextMode === 'REINVEST') {
+      setReinvestedInput(totalCostUah.toFixed(2));
+      setOwnInput('0.00');
+    } else {
+      const existingReinv = Number(reinvestedInput.replace(',', '.'));
+      const suggested =
+        Number.isFinite(existingReinv) &&
+        existingReinv > 0 &&
+        existingReinv < totalCostUah
+          ? existingReinv
+          : Math.min(totalCostUah, effectiveAvailablePoolUah);
+      const clamped = round2(Math.max(0, suggested));
+      setReinvestedInput(clamped.toFixed(2));
+      setOwnInput(Math.max(0, round2(totalCostUah - clamped)).toFixed(2));
+    }
+  };
+
+  const handleUseAvailablePool = () => {
+    if (effectiveAvailablePoolUah <= 0.005) {
+      return;
+    }
+    if (totalCostUah > 0 && effectiveAvailablePoolUah >= totalCostUah - 0.005) {
+      setFundingMode('REINVEST');
+      setReinvestedInput(totalCostUah.toFixed(2));
+      setOwnInput('0.00');
+    } else {
+      const reinv =
+        totalCostUah > 0
+          ? round2(Math.min(totalCostUah, effectiveAvailablePoolUah))
+          : effectiveAvailablePoolUah;
+      setFundingMode('MIXED');
+      setReinvestedInput(reinv.toFixed(2));
+      setOwnInput(
+        totalCostUah > 0
+          ? Math.max(0, round2(totalCostUah - reinv)).toFixed(2)
+          : '0.00',
+      );
+    }
+  };
 
   const handleFetchNbuRate = async () => {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(purchaseDate)) {
@@ -141,13 +284,45 @@ function OvdpPurchaseModal({ store, draft, onClose }: PurchaseModalProps) {
       return;
     }
 
+    const exactTotal = round2(parsedPrice * parsedQty);
+    let finalIsReinvestment = fundingMode === 'REINVEST';
+    let finalReinvestedAmountUah: number | undefined;
+
+    if (fundingMode === 'MIXED') {
+      const parsedReinv = Number(reinvestedInput.replace(',', '.'));
+      if (
+        !Number.isFinite(parsedReinv) ||
+        parsedReinv < 0 ||
+        parsedReinv > exactTotal + 0.01
+      ) {
+        setError(
+          `Сума з реінвестування має бути в межах від 0 до ${formatMoney(exactTotal, 'UAH', 2)}.`,
+        );
+        return;
+      }
+      const clampedReinv = round2(Math.min(exactTotal, Math.max(0, parsedReinv)));
+      if (clampedReinv <= 0.005) {
+        finalIsReinvestment = false;
+        finalReinvestedAmountUah = undefined;
+      } else if (exactTotal - clampedReinv <= 0.005) {
+        finalIsReinvestment = true;
+        finalReinvestedAmountUah = undefined;
+      } else {
+        finalIsReinvestment = false;
+        finalReinvestedAmountUah = clampedReinv;
+      }
+    }
+
     setIsSaving(true);
     try {
       await store.saveOvdpPurchase({
         id: draft.existingId ?? createId('ovdp'),
         purchaseDate,
         isin: cleanIsin,
-        isReinvestment,
+        isReinvestment: finalIsReinvestment,
+        ...(finalReinvestedAmountUah !== undefined
+          ? { reinvestedAmountUah: finalReinvestedAmountUah }
+          : {}),
         priceUah: parsedPrice,
         quantity: parsedQty,
         usdRateAtPurchase: parsedRate,
@@ -167,7 +342,7 @@ function OvdpPurchaseModal({ store, draft, onClose }: PurchaseModalProps) {
       aria-modal="true"
       aria-labelledby="ovdp-purchase-modal-title"
     >
-      <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+      <div className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
         <div className="flex items-center justify-between">
           <h2
             id="ovdp-purchase-modal-title"
@@ -175,7 +350,7 @@ function OvdpPurchaseModal({ store, draft, onClose }: PurchaseModalProps) {
           >
             {draft.existingId
               ? 'Редагування купівлі ОВДП'
-              : draft.isReinvestment
+              : draft.fundingMode === 'REINVEST'
                 ? 'Реінвестування в ОВДП'
                 : 'Нова купівля ОВДП'}
           </h2>
@@ -198,14 +373,34 @@ function OvdpPurchaseModal({ store, draft, onClose }: PurchaseModalProps) {
           </div>
         )}
 
-        <form onSubmit={(e) => void handleSubmit(e)} className="mt-4 space-y-3.5">
-          {/* Source Toggle: Own vs Reinvestment */}
-          <div className="grid grid-cols-2 rounded-xl bg-slate-100 p-1 dark:bg-slate-800">
+        {/* Live Available Uninvested Payout Pool Pill */}
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/90 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-800/50">
+          <div className="flex items-center gap-1.5 text-slate-600 dark:text-slate-300 tabular-nums">
+            <Coins className="h-3.5 w-3.5 text-amber-500" />
+            <span>Залишок виплат:</span>
+            <strong className="text-slate-900 dark:text-white">
+              {formatMoney(effectiveAvailablePoolUah, 'UAH', 2)}
+            </strong>
+          </div>
+          {effectiveAvailablePoolUah > 0.01 && (
             <button
               type="button"
-              onClick={() => setIsReinvestment(false)}
-              className={`min-h-[38px] rounded-lg text-xs font-semibold transition ${
-                !isReinvestment
+              onClick={handleUseAvailablePool}
+              className="rounded-lg bg-emerald-600/12 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 transition hover:bg-emerald-600/20 dark:text-emerald-300"
+            >
+              Використати залишок
+            </button>
+          )}
+        </div>
+
+        <form onSubmit={(e) => void handleSubmit(e)} className="mt-4 space-y-3.5">
+          {/* 3-Way Source Switcher: Own | Mixed | Reinvestment */}
+          <div className="grid grid-cols-3 gap-1 rounded-xl bg-slate-100 p-1 dark:bg-slate-800">
+            <button
+              type="button"
+              onClick={() => handleModeChange('OWN')}
+              className={`min-h-[38px] rounded-lg px-2 text-xs font-semibold transition ${
+                fundingMode === 'OWN'
                   ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-white'
                   : 'text-slate-600 dark:text-slate-400'
               }`}
@@ -214,9 +409,20 @@ function OvdpPurchaseModal({ store, draft, onClose }: PurchaseModalProps) {
             </button>
             <button
               type="button"
-              onClick={() => setIsReinvestment(true)}
-              className={`min-h-[38px] rounded-lg text-xs font-semibold transition ${
-                isReinvestment
+              onClick={() => handleModeChange('MIXED')}
+              className={`min-h-[38px] rounded-lg px-2 text-xs font-semibold transition ${
+                fundingMode === 'MIXED'
+                  ? 'bg-indigo-600 text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              Частково (мікс)
+            </button>
+            <button
+              type="button"
+              onClick={() => handleModeChange('REINVEST')}
+              className={`min-h-[38px] rounded-lg px-2 text-xs font-semibold transition ${
+                fundingMode === 'REINVEST'
                   ? 'bg-emerald-600 text-white shadow-xs'
                   : 'text-slate-600 dark:text-slate-400'
               }`}
@@ -254,15 +460,13 @@ function OvdpPurchaseModal({ store, draft, onClose }: PurchaseModalProps) {
                     );
                     if (nextIssue && draft.reinvestSourceAmountUah) {
                       const nominal = nextIssue.nominalUah || 1000;
-                      setPriceUah(String(nominal));
-                      setQuantity(
-                        String(
-                          Math.max(
-                            1,
-                            Math.floor(draft.reinvestSourceAmountUah / nominal),
-                          ),
-                        ),
+                      const nextQty = Math.max(
+                        1,
+                        Math.floor(draft.reinvestSourceAmountUah / nominal),
                       );
+                      setPriceUah(String(nominal));
+                      setQuantity(String(nextQty));
+                      syncLinkedSplitForNewTotal(round2(nominal * nextQty));
                     }
                   }}
                   required
@@ -301,7 +505,7 @@ function OvdpPurchaseModal({ store, draft, onClose }: PurchaseModalProps) {
                 min="0"
                 placeholder="1000.00"
                 value={priceUah}
-                onChange={(e) => setPriceUah(e.target.value)}
+                onChange={(e) => handlePriceChange(e.target.value)}
                 required
                 className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white tabular-nums"
               />
@@ -317,12 +521,49 @@ function OvdpPurchaseModal({ store, draft, onClose }: PurchaseModalProps) {
                 min="1"
                 placeholder="10"
                 value={quantity}
-                onChange={(e) => setQuantity(e.target.value)}
+                onChange={(e) => handleQuantityChange(e.target.value)}
                 required
                 className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white tabular-nums"
               />
             </label>
           </div>
+
+          {/* Linked Mixed Funding Inputs */}
+          {fundingMode === 'MIXED' && (
+            <div className="grid grid-cols-2 gap-3 rounded-xl border border-indigo-500/30 bg-indigo-500/8 p-3 dark:bg-indigo-500/12">
+              <label className="block">
+                <span className="text-xs font-medium text-indigo-800 dark:text-indigo-200">
+                  З реінвестування (₴)
+                </span>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  max={totalCostUah > 0 ? totalCostUah : undefined}
+                  value={reinvestedInput}
+                  onChange={(e) => handleReinvestedInputChange(e.target.value)}
+                  required
+                  className="mt-1 w-full rounded-xl border border-indigo-300 bg-white px-3 py-2 text-sm font-semibold text-slate-900 focus:border-indigo-500 focus:outline-none dark:border-indigo-700 dark:bg-slate-900 dark:text-white tabular-nums"
+                />
+              </label>
+
+              <label className="block">
+                <span className="text-xs font-medium text-indigo-800 dark:text-indigo-200">
+                  Власні кошти (₴)
+                </span>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  max={totalCostUah > 0 ? totalCostUah : undefined}
+                  value={ownInput}
+                  onChange={(e) => handleOwnInputChange(e.target.value)}
+                  required
+                  className="mt-1 w-full rounded-xl border border-indigo-300 bg-white px-3 py-2 text-sm font-semibold text-slate-900 focus:border-indigo-500 focus:outline-none dark:border-indigo-700 dark:bg-slate-900 dark:text-white tabular-nums"
+                />
+              </label>
+            </div>
+          )}
 
           <label className="block">
             <div className="flex items-center justify-between">
@@ -712,6 +953,271 @@ function OvdpIssueModal({ store, existingIssue, onClose }: IssueModalProps) {
   );
 }
 
+interface PayoutConfirmModalProps {
+  store: FinanceStore;
+  row: OvdpPayoutRow;
+  existingActualRate?: number;
+  existingQtyOverride?: number;
+  onClose: () => void;
+}
+
+function OvdpPayoutConfirmModal({
+  store,
+  row,
+  existingActualRate,
+  existingQtyOverride,
+  onClose,
+}: PayoutConfirmModalProps) {
+  const [usdRate, setUsdRate] = useState<string>(() =>
+    (existingActualRate ?? row.appliedUsdRate).toFixed(4).replace(/\.?0+$/, ''),
+  );
+  const [withdrawnUah, setWithdrawnUah] = useState<string>(() =>
+    row.withdrawnUah > 0 ? row.withdrawnUah.toFixed(2) : '',
+  );
+  const [isFetchingRate, setIsFetchingRate] = useState(false);
+  const [rateHint, setRateHint] = useState<string | null>(() =>
+    existingActualRate !== undefined
+      ? 'Збережений фактичний курс виплати'
+      : null,
+  );
+  const [error, setError] = useState<string | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
+
+  useEffect(() => {
+    if (existingActualRate !== undefined) {
+      return;
+    }
+    let cancelled = false;
+    const loadRate = async () => {
+      setIsFetchingRate(true);
+      try {
+        const rate = await store.getHistoricalFxRate('USD', row.date);
+        if (!cancelled) {
+          setUsdRate(rate.toFixed(4).replace(/\.?0+$/, ''));
+          setRateHint(`Курс НБУ за ${formatShortDate(row.date)}`);
+        }
+      } catch {
+        if (!cancelled) {
+          setRateHint('Підставлено поточний курс USD');
+        }
+      } finally {
+        if (!cancelled) {
+          setIsFetchingRate(false);
+        }
+      }
+    };
+    void loadRate();
+    return () => {
+      cancelled = true;
+    };
+  }, [existingActualRate, row.date, store]);
+
+  const handleFetchRate = async () => {
+    setIsFetchingRate(true);
+    try {
+      const rate = await store.getHistoricalFxRate('USD', row.date);
+      setUsdRate(rate.toFixed(4).replace(/\.?0+$/, ''));
+      setRateHint(`Курс НБУ за ${formatShortDate(row.date)}`);
+    } catch {
+      setRateHint('Не вдалося завантажити курс НБУ');
+    } finally {
+      setIsFetchingRate(false);
+    }
+  };
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    const parsedRate = Number(usdRate.replace(',', '.'));
+    const parsedWithdrawn = withdrawnUah.trim()
+      ? Number(withdrawnUah.replace(',', '.'))
+      : 0;
+
+    if (!Number.isFinite(parsedRate) || parsedRate <= 0) {
+      setError('Вкажіть коректний курс USD більше 0.');
+      return;
+    }
+    if (
+      !Number.isFinite(parsedWithdrawn) ||
+      parsedWithdrawn < 0 ||
+      parsedWithdrawn > row.amountUah + 0.01
+    ) {
+      setError(
+        `Сума виведення на банк має бути від 0 до ${formatMoney(row.amountUah, 'UAH', 2)}.`,
+      );
+      return;
+    }
+
+    setIsSaving(true);
+    try {
+      const cleanWithdrawn = round2(parsedWithdrawn);
+      await store.saveOvdpPayoutOverride({
+        key: row.key,
+        qtyOverride: existingQtyOverride,
+        receivedConfirmed: true,
+        actualUsdRate: parsedRate,
+        ...(cleanWithdrawn > 0 ? { withdrawnUah: cleanWithdrawn } : {}),
+      });
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Помилка збереження виплати');
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleUnconfirm = async () => {
+    setIsSaving(true);
+    try {
+      await store.saveOvdpPayoutOverride({
+        key: row.key,
+        qtyOverride: existingQtyOverride,
+        receivedConfirmed: false,
+        actualUsdRate: existingActualRate,
+      });
+      onClose();
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="ovdp-payout-modal-title"
+    >
+      <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex items-center justify-between">
+          <h2
+            id="ovdp-payout-modal-title"
+            className="text-lg font-semibold text-slate-900 dark:text-white"
+          >
+            {row.isPaid ? 'Деталі отриманої виплати' : 'Підтвердження виплати ОВДП'}
+          </h2>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Закрити"
+            className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
+          >
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+
+        <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50/80 p-3 text-xs dark:border-slate-800 dark:bg-slate-800/50">
+          <div className="flex items-center justify-between">
+            <span className="text-slate-500 dark:text-slate-400">
+              {row.type === 'REDEMPTION' ? 'Погашення' : 'Купон'} · {row.isin}
+            </span>
+            <span className="font-semibold text-slate-800 dark:text-slate-200">
+              {formatShortDate(row.date)}
+            </span>
+          </div>
+          <div className="mt-1.5 flex items-center justify-between">
+            <span className="text-slate-500 dark:text-slate-400">Сума виплати:</span>
+            <span className="text-sm font-bold text-slate-900 dark:text-white tabular-nums">
+              {formatMoney(row.amountUah, 'UAH', 2)}
+            </span>
+          </div>
+        </div>
+
+        <form onSubmit={(e) => void handleSubmit(e)} className="mt-4 space-y-3.5">
+          <label className="block">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                Фактичний курс USD (₴)
+              </span>
+              <button
+                type="button"
+                disabled={isFetchingRate}
+                onClick={() => void handleFetchRate()}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 hover:text-emerald-500 disabled:opacity-60 dark:text-emerald-400"
+              >
+                <RefreshCw
+                  className={`h-3 w-3 ${isFetchingRate ? 'animate-spin' : ''}`}
+                />
+                <span>Курс НБУ</span>
+              </button>
+            </div>
+            <input
+              type="number"
+              step="any"
+              min="0"
+              value={usdRate}
+              onChange={(e) => setUsdRate(e.target.value)}
+              required
+              className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white tabular-nums"
+            />
+            {rateHint && (
+              <span className="mt-1 block text-[11px] text-slate-500 dark:text-slate-400">
+                {rateHint}
+              </span>
+            )}
+          </label>
+
+          <label className="block">
+            <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+              Виведено на банк (₴) (опційно)
+            </span>
+            <input
+              type="number"
+              step="0.01"
+              min="0"
+              max={row.amountUah}
+              placeholder="0.00"
+              value={withdrawnUah}
+              onChange={(e) => setWithdrawnUah(e.target.value)}
+              className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white tabular-nums"
+            />
+            <span className="mt-1 block text-[11px] text-slate-500 dark:text-slate-400">
+              Якщо частину або всю виплату виведено з брокерського рахунку на банківську картку.
+            </span>
+          </label>
+
+          {error && (
+            <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+              {error}
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-2 pt-1">
+            {row.isPaid ? (
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={() => void handleUnconfirm()}
+                className="min-h-[42px] rounded-xl border border-rose-500/30 px-3 py-2 text-xs font-semibold text-rose-600 hover:bg-rose-500/10 dark:text-rose-400"
+              >
+                Скасувати
+              </button>
+            ) : (
+              <div />
+            )}
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={onClose}
+                className="min-h-[42px] rounded-xl border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              >
+                Закрити
+              </button>
+              <button
+                type="submit"
+                disabled={isSaving}
+                className="min-h-[42px] rounded-xl bg-emerald-600 px-5 py-2 text-sm font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-60"
+              >
+                {isSaving ? 'Збереження…' : row.isPaid ? 'Зберегти' : 'Підтвердити'}
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
 export function OvdpPage({ store, displayCurrency }: OvdpPageProps) {
   const {
     ovdpSummary,
@@ -734,6 +1240,9 @@ export function OvdpPage({ store, displayCurrency }: OvdpPageProps) {
     undefined,
   );
   const [icuImportOpen, setIcuImportOpen] = useState(false);
+  const [confirmingPayout, setConfirmingPayout] = useState<OvdpPayoutRow | null>(
+    null,
+  );
 
   // Editable goal target state
   const [isEditingGoal, setIsEditingGoal] = useState(false);
@@ -812,7 +1321,7 @@ export function OvdpPage({ store, displayCurrency }: OvdpPageProps) {
     setPurchaseDraft({
       purchaseDate: getTodayIsoDate(),
       isin: defaultIsin,
-      isReinvestment: false,
+      fundingMode: 'OWN',
       priceUah: String(issue?.nominalUah ?? 1000),
       quantity: '',
       usdRateAtPurchase: String(activeRates.usdUah),
@@ -832,7 +1341,7 @@ export function OvdpPage({ store, displayCurrency }: OvdpPageProps) {
     setPurchaseDraft({
       purchaseDate: today,
       isin: targetIsin,
-      isReinvestment: true,
+      fundingMode: 'REINVEST',
       priceUah: String(defaultPrice),
       quantity: String(suggestedQty),
       usdRateAtPurchase: String(activeRates.usdUah),
@@ -841,11 +1350,14 @@ export function OvdpPage({ store, displayCurrency }: OvdpPageProps) {
   };
 
   const openEditPurchaseModal = (purchase: OvdpPurchase) => {
+    const split = splitOvdpPurchaseFunding(purchase);
     setPurchaseDraft({
       existingId: purchase.id,
       purchaseDate: purchase.purchaseDate,
       isin: purchase.isin,
-      isReinvestment: purchase.isReinvestment,
+      fundingMode: split.mode,
+      reinvestedAmountUah: split.reinvestedUah,
+      originalReinvestedUah: split.reinvestedUah,
       priceUah: String(purchase.priceUah),
       quantity: String(purchase.quantity),
       usdRateAtPurchase: String(purchase.usdRateAtPurchase),
@@ -858,27 +1370,6 @@ export function OvdpPage({ store, displayCurrency }: OvdpPageProps) {
       await updateSettings({ ovdpGoalUah: parsed });
     }
     setIsEditingGoal(false);
-  };
-
-  const handleTogglePayoutPaid = async (row: OvdpPayoutRow) => {
-    const existing = overrideMap.get(row.key);
-    const nextPaid = !row.isPaid;
-    let rate = existing?.actualUsdRate;
-
-    if (nextPaid && rate === undefined) {
-      try {
-        rate = await getHistoricalFxRate('USD', row.date);
-      } catch {
-        rate = effectiveUsdRate;
-      }
-    }
-
-    await saveOvdpPayoutOverride({
-      key: row.key,
-      qtyOverride: existing?.qtyOverride,
-      receivedConfirmed: nextPaid,
-      actualUsdRate: nextPaid ? rate : existing?.actualUsdRate,
-    });
   };
 
   const startInlineRateEdit = (row: OvdpPayoutRow) => {
@@ -898,6 +1389,9 @@ export function OvdpPage({ store, displayCurrency }: OvdpPageProps) {
       qtyOverride: existing?.qtyOverride,
       receivedConfirmed: existing?.receivedConfirmed ?? row.isPaid,
       actualUsdRate: parsed,
+      ...(existing?.withdrawnUah !== undefined
+        ? { withdrawnUah: existing.withdrawnUah }
+        : {}),
     });
     setEditingRateKey(null);
   };
@@ -937,6 +1431,18 @@ export function OvdpPage({ store, displayCurrency }: OvdpPageProps) {
                   ({formatShortDate(settings.icuLimitUpdatedAt)})
                 </span>
               )}
+            </div>
+          )}
+          {ovdpSummary.availableReinvestPoolUah > 1 && (
+            <div
+              title="Отримані купони/погашення, ще не реінвестовані й не виведені на банк"
+              className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-xs font-semibold text-amber-800 dark:text-amber-300 tabular-nums"
+            >
+              <Coins className="h-3.5 w-3.5 shrink-0" />
+              <span>
+                Залишок виплат:{' '}
+                {formatMoney(ovdpSummary.availableReinvestPoolUah, 'UAH', 2)}
+              </span>
             </div>
           )}
         </div>
@@ -1232,11 +1738,11 @@ export function OvdpPage({ store, displayCurrency }: OvdpPageProps) {
                     <div className="flex items-start gap-3">
                       <button
                         type="button"
-                        onClick={() => void handleTogglePayoutPaid(row)}
+                        onClick={() => setConfirmingPayout(row)}
                         title={
                           row.isPaid
-                            ? 'Позначити як майбутню'
-                            : 'Позначити як отриману'
+                            ? 'Редагувати підтвердження / виведення'
+                            : 'Підтвердити отримання виплати'
                         }
                         className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border transition ${
                           row.isPaid
@@ -1264,6 +1770,11 @@ export function OvdpPage({ store, displayCurrency }: OvdpPageProps) {
                           <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
                             {row.isin}
                           </span>
+                          {row.withdrawnUah > 0 && (
+                            <span className="rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300 tabular-nums">
+                              Виведено: {formatMoney(row.withdrawnUah, 'UAH', 2)}
+                            </span>
+                          )}
                         </div>
 
                         <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
@@ -1401,7 +1912,8 @@ export function OvdpPage({ store, displayCurrency }: OvdpPageProps) {
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                   {sortedPurchases.map((p) => {
-                    const sumUah = p.priceUah * p.quantity;
+                    const split = splitOvdpPurchaseFunding(p);
+                    const sumUah = split.totalUah;
                     const sumUsd =
                       p.usdRateAtPurchase > 0 ? sumUah / p.usdRateAtPurchase : 0;
                     return (
@@ -1416,15 +1928,27 @@ export function OvdpPage({ store, displayCurrency }: OvdpPageProps) {
                           {p.isin}
                         </td>
                         <td className="whitespace-nowrap px-4 py-3">
-                          <span
-                            className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
-                              p.isReinvestment
-                                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                                : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
-                            }`}
-                          >
-                            {p.isReinvestment ? 'Реінвест' : 'Власні'}
-                          </span>
+                          {split.mode === 'MIXED' ? (
+                            <div>
+                              <span className="inline-block rounded-md bg-indigo-500/15 px-2 py-0.5 text-[11px] font-semibold text-indigo-700 dark:text-indigo-300 tabular-nums">
+                                Мікс · {formatMoney(split.reinvestedUah, 'UAH', 0)} реінв.
+                              </span>
+                              <div className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
+                                Власні: {formatMoney(split.ownUah, 'UAH', 2)} · Реінв.:{' '}
+                                {formatMoney(split.reinvestedUah, 'UAH', 2)}
+                              </div>
+                            </div>
+                          ) : (
+                            <span
+                              className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
+                                split.mode === 'REINVEST'
+                                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                  : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                              }`}
+                            >
+                              {split.mode === 'REINVEST' ? 'Реінвест' : 'Власні'}
+                            </span>
+                          )}
                         </td>
                         <td className="whitespace-nowrap px-4 py-3 text-xs text-slate-600 dark:text-slate-300 tabular-nums">
                           {formatNumber(p.quantity, 0)} шт ×{' '}
@@ -1604,6 +2128,16 @@ export function OvdpPage({ store, displayCurrency }: OvdpPageProps) {
         <IcuImportModal
           store={store}
           onClose={() => setIcuImportOpen(false)}
+        />
+      )}
+
+      {confirmingPayout && (
+        <OvdpPayoutConfirmModal
+          store={store}
+          row={confirmingPayout}
+          existingActualRate={overrideMap.get(confirmingPayout.key)?.actualUsdRate}
+          existingQtyOverride={overrideMap.get(confirmingPayout.key)?.qtyOverride}
+          onClose={() => setConfirmingPayout(null)}
         />
       )}
     </div>

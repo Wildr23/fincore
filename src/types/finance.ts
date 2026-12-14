@@ -53,6 +53,13 @@ export interface PhysicalAsset {
   historicalPrice?: number;
   historicalCurrency?: CurrencyCode;
   areaSqm?: number;
+  city?: string;
+  pricePerSqmUsd?: number;
+  carMake?: string;
+  carModel?: string;
+  carYear?: number;
+  mileageKm?: number;
+  valuationUpdatedAt?: string; // ISO YYYY-MM-DD
   annualChangePct?: number; // e.g., -8 for vehicle depreciation
   linkedLoanId?: string;
   purchaseDate?: string; // ISO YYYY-MM-DD
@@ -103,6 +110,8 @@ export interface OvdpPurchase {
   purchaseDate: string; // ISO YYYY-MM-DD
   isin: string;
   isReinvestment: boolean;
+  /** Exact UAH portion funded from OVDP payouts (0 <= value <= priceUah * quantity). */
+  reinvestedAmountUah?: number;
   priceUah: number;
   quantity: number;
   usdRateAtPurchase: number;
@@ -113,6 +122,8 @@ export interface OvdpPayoutOverride {
   actualUsdRate?: number;
   receivedConfirmed?: boolean;
   qtyOverride?: number;
+  /** Coupon/redemption cash withdrawn back to a bank account (UAH). */
+  withdrawnUah?: number;
 }
 
 export interface Loan {

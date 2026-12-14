@@ -81,6 +81,129 @@ export class FinCoreDB extends Dexie {
 
 export const db = new FinCoreDB();
 
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+/**
+ * Idempotent sanitizer for legacy USD loans whose payment rows were erroneously
+ * stored in UAH instead of native USD.
+ * If a USD loan's payment principals sum to > 5x loan.principalUah while
+ * sum(principal / rate) matches loan.principalUah within +-2%, converts those
+ * payment rows into native USD (rounded to 2 decimals).
+ */
+export function sanitizeUsdLoanPayments(
+  loans: Loan[],
+  payments: LoanPayment[],
+): { payments: LoanPayment[]; changedIds: string[]; changed: boolean } {
+  const usdLoansById = new Map<string, Loan>();
+  for (const loan of loans) {
+    if ((loan.currency ?? 'UAH') === 'USD' && loan.principalUah > 0) {
+      usdLoansById.set(loan.id, loan);
+    }
+  }
+
+  if (usdLoansById.size === 0 || payments.length === 0) {
+    return { payments, changedIds: [], changed: false };
+  }
+
+  const paymentsByLoan = new Map<string, LoanPayment[]>();
+  for (const p of payments) {
+    if (!usdLoansById.has(p.loanId)) {
+      continue;
+    }
+    const list = paymentsByLoan.get(p.loanId);
+    if (list) {
+      list.push(p);
+    } else {
+      paymentsByLoan.set(p.loanId, [p]);
+    }
+  }
+
+  const loansToConvert = new Set<string>();
+  for (const [loanId, rows] of paymentsByLoan.entries()) {
+    const loan = usdLoansById.get(loanId)!;
+    let rawPrincipalSum = 0;
+    let convertedPrincipalSum = 0;
+    let allHavePositiveRate = true;
+
+    for (const row of rows) {
+      const rate =
+        row.actualUsdRate && row.actualUsdRate > 0
+          ? row.actualUsdRate
+          : loan.baseUsdRate;
+      if (!Number.isFinite(rate) || rate <= 0) {
+        allHavePositiveRate = false;
+        break;
+      }
+      rawPrincipalSum += row.principalUah;
+      convertedPrincipalSum += row.principalUah / rate;
+    }
+
+    if (!allHavePositiveRate) {
+      continue;
+    }
+
+    const isUahScaled = rawPrincipalSum > loan.principalUah * 5;
+    const withinTwoPct =
+      Math.abs(convertedPrincipalSum - loan.principalUah) / loan.principalUah <=
+      0.02;
+
+    if (isUahScaled && withinTwoPct) {
+      loansToConvert.add(loanId);
+    }
+  }
+
+  if (loansToConvert.size === 0) {
+    return { payments, changedIds: [], changed: false };
+  }
+
+  const changedIds: string[] = [];
+  const sanitized = payments.map((row) => {
+    if (!loansToConvert.has(row.loanId)) {
+      return row;
+    }
+    const loan = usdLoansById.get(row.loanId)!;
+    const rate =
+      row.actualUsdRate && row.actualUsdRate > 0
+        ? row.actualUsdRate
+        : loan.baseUsdRate;
+    changedIds.push(row.id);
+    return {
+      ...row,
+      principalUah: round2(row.principalUah / rate),
+      interestUah: round2(row.interestUah / rate),
+      commissionUah: round2(row.commissionUah / rate),
+      totalPaymentUah: round2(row.totalPaymentUah / rate),
+      remainingBalanceUah: round2(row.remainingBalanceUah / rate),
+    };
+  });
+
+  return { payments: sanitized, changedIds, changed: true };
+}
+
+/**
+ * Persists any sanitized USD loan payment rows directly in IndexedDB (idempotent).
+ */
+export async function sanitizeDatabaseLoanPayments(
+  database: FinCoreDB = db,
+): Promise<boolean> {
+  const [loans, loanPayments] = await Promise.all([
+    database.loans.toArray(),
+    database.loanPayments.toArray(),
+  ]);
+  const result = sanitizeUsdLoanPayments(loans, loanPayments);
+  if (!result.changed) {
+    return false;
+  }
+  const changedSet = new Set(result.changedIds);
+  const updatedRows = result.payments.filter((p) => changedSet.has(p.id));
+  if (updatedRows.length > 0) {
+    await database.loanPayments.bulkPut(updatedRows);
+  }
+  return true;
+}
+
 export async function getMetaValue<T>(
   key: string,
   database: FinCoreDB = db,
@@ -253,6 +376,10 @@ export async function importFromJson(
   const mergedSettings = mergeAppSettings(data.settings);
   const physicalAssets = data.physicalAssets ?? [];
   const bankTransactions = data.bankTransactions ?? [];
+  const { payments: sanitizedLoanPayments } = sanitizeUsdLoanPayments(
+    data.loans,
+    data.loanPayments,
+  );
 
   await database.transaction(
     'rw',
@@ -302,8 +429,8 @@ export async function importFromJson(
         data.loans.length > 0
           ? database.loans.bulkPut(data.loans)
           : Promise.resolve(),
-        data.loanPayments.length > 0
-          ? database.loanPayments.bulkPut(data.loanPayments)
+        sanitizedLoanPayments.length > 0
+          ? database.loanPayments.bulkPut(sanitizedLoanPayments)
           : Promise.resolve(),
         physicalAssets.length > 0
           ? database.physicalAssets.bulkPut(physicalAssets)

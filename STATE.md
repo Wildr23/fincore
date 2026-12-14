@@ -1,29 +1,22 @@
 # FinCore State
 
 ## Completed Tasks
-- **Tasks 1–5**: Domain types, IndexedDB, Google Drive Sync, Market Data, Store, Overview/Portfolio/OVDP/Loans/Simulator UI, PWA build — verified.
-- **Task 6**: Financial Math Fixes, Dual Mortgage Coverage & USD Breakeven (`$/m²`) — verified.
-- **Task 7**: Physical Assets, Multi-Currency Loans & 4-Strategy What-If Goal Simulator — verified.
-- **Task 8: Browser PDF Importers (UKRSIBBANK & ICU Trade) + Monthly Cash-Flow («Бюджет»)** — verified (`vitest`: 33/33, `npm run build`: 0).
-- **Mobile Polish & Property Cost-Basis Update**: `overflow-x-clip` + `min-w-0 max-w-full` across layout/charts; `PhysicalAsset` historical price/currency & capital gain (`Δ` in `$`/`₴`) — verified (`vitest`: 33/33, `npm run build`: 0).
+- **Tasks 1–7**: Domain types, IndexedDB, Google Drive Sync, Market Data, Store, Overview/Portfolio/OVDP/Loans/Simulator UI, Physical Assets, Multi-Currency Loans, 4-Strategy Goal Simulator, PWA — verified.
+- **Task 8**: Browser PDF Importers (UKRSIBBANK & ICU Trade) + Monthly Cash-Flow («Бюджет») + Mobile Overflow & Property Cost-Basis — verified.
+- **Task 9: Charts Fix, USD Loan Sanitizer, Partial OVDP Reinvestment & Market Valuation Helpers** — verified (`vitest`: 42/42, `npm run build`: 0).
 
 ## Key Files & Exports
-- `src/types/finance.ts`: `BankTransaction`, `BankTransactionCategory`, `BankTransactionSource`, `BankCategoryRule`, `AppSettings`, `SimulatorPrefs`, `FinCoreData`, `PhysicalAsset` (w/ `historicalPrice?`, `historicalCurrency?`), `Loan`, `PlannedGoalPrefs`.
-- `src/utils/portfolioCalc.ts`: `calcPhysicalAssetsSummary` (`PhysicalAssetValuation` w/ `historicalValueUah/Usd`, `hasHistoricalPrice`, `capitalGainUah/Usd/Pct`; `PhysicalAssetsSummary` w/ totals).
-- `src/index.css` & `src/components/Layout.tsx`: `overflow-x: clip`, `min-w-0 max-w-full` mobile overflow protection for viewport, main column, header, nav, and Recharts wrappers.
-- `src/pages/PortfolioPage.tsx`: «Майно» tab & modal with `Оціночна вартість`, optional `Ціна купівлі` (`historicalPrice`/`historicalCurrency`), and capital gain/loss (`Δ` in `$` and `₴`).
-- `src/db/database.ts`: `FinCoreDB` (Dexie v3 w/ `bankTransactions` & `physicalAssets` stores), `mergeAppSettings`, `exportToJson`, `importFromJson` (defaults `physicalAssets: []`, `bankTransactions: []`).
-- `src/utils/pdfExtractor.ts`: `ensurePdfWorker` (`pdfjs-dist` worker `?url`), `extractPdfPagesText` (client-side PDF text extraction).
-- `src/utils/ukrsibPdfParser.ts`: `parseUkrsibPdf`, `parseUkrsibText`, `categorizeBankTransaction`, `buildBankTransactionId`, `parseUaNumber`, `dmyToIsoDate`.
-- `src/utils/icuPdfParser.ts`: `parseIcuReportPdf`, `parseIcuReportText`, `reconcileIcuReport` (Sections 2, 4, 6 + dedup + price-drift + reinvestment detection).
-- `src/utils/budgetCalc.ts`: `calcMonthSummary`, `calcMonthlyBudgetSeries`, `averageMonthlySummaries`, `BANK_CATEGORY_META`, `ALL_BANK_CATEGORIES`.
-- `src/hooks/useFinanceStore.ts`: `useFinanceStore` (`bankTransactions`, `saveBankTransaction`, `bulkSaveBankTransactions`, `deleteBankTransaction`, `bulkSaveOvdpPurchases`, `bulkSaveOvdpPayoutOverrides`, `physicalAssets`, `netWorthSummary`).
-- `src/pages/BudgetPage.tsx`: Monthly Cash-Flow «Бюджет» tab, UKRSIB PDF dry-run import modal, «Чи вистачає ЗП?» traffic-light card, one-click push to Simulator, Recharts trend chart, transaction table w/ 1-tap category switcher & custom keyword rules.
-- `src/components/IcuImportModal.tsx`: ICU Trade PDF dry-run preview (new trades w/ reinvestment toggle, optional price reconciliation, Section 4 coupon confirm, Section 6 limit).
-- `src/components/HelpModal.tsx`: Monthly routines checklist modal (`?` button in `Layout.tsx` header).
-- `src/pages/OvdpPage.tsx`: Header bar w/ **Ліміт ICU** pill badge & **Імпорт PDF-звіту ICU** button.
-- `src/pages/SimulatorPage.tsx`: Reads persisted `simulatorPrefs.monthlyContributionUah`.
-- `src/utils/__tests__/pdfParsers.test.ts`: Unit tests for UKRSIB parser, ICU parser/reconciliation, and budget cash-flow calculations.
+- `src/index.css` & `src/pages/OverviewPage.tsx`: Removed `.recharts-wrapper` from `max-width: 100%` (fixes blank Recharts charts); 1-point snapshot dot + trend-line hint.
+- `src/components/Layout.tsx`: Single Settings button in top header (removed duplicate desktop sidebar footer button).
+- `src/types/finance.ts`: `OvdpPurchase.reinvestedAmountUah?`, `OvdpPayoutOverride.withdrawnUah?`, `PhysicalAsset` market fields (`city?`, `pricePerSqmUsd?`, `carMake?`, `carModel?`, `carYear?`, `mileageKm?`, `valuationUpdatedAt?`).
+- `src/db/database.ts` & `src/hooks/useFinanceStore.ts`: `sanitizeUsdLoanPayments`, `sanitizeDatabaseLoanPayments` (idempotent USD loan UAH-payment fixer on `importFromJson` + DB load).
+- `src/pages/LoansPage.tsx`: USD loan progress shows `₴ ($)` paid totals; closed-loan (`unpaidCount === 0`) summary card w/ total `₴`/`$` paid and weighted-avg repayment FX rate.
+- `src/utils/portfolioCalc.ts`: `splitOvdpPurchaseFunding` (`OWN`/`MIXED`/`REINVEST`), `OvdpPortfolioSummary.withdrawnPayoutsUah`, `availableReinvestPoolUah`, `OvdpPayoutRow.withdrawnUah`.
+- `src/pages/OvdpPage.tsx`: 3-way funding switcher (`Власні кошти` | `Частково (мікс)` | `Реінвестування`), live uninvested pool pill + 1-click «Використати залишок», linked own/reinvest inputs, mixed badges, `OvdpPayoutConfirmModal` w/ `withdrawnUah`.
+- `src/utils/icuPdfParser.ts` & `src/components/IcuImportModal.tsx`: Parses all Section 4 cash rows (`DEPOSIT`/`COUPON`/`WITHDRAWAL`), 2-bucket chronological cash ledger, editable `reinvestedAmountUah` per new trade, historical funding-split reconciliation toggle.
+- `src/utils/assetValuation.ts` & `src/pages/PortfolioPage.tsx`: `LUN_CITY_BENCHMARKS`, `findLunCityBenchmark`, `calcRealEstateValueFromSqm`, `calcPricePerSqmUsd`, `calcIndicativeDepreciatedValue`, `buildLunStatUrl`, `buildAutoRiaUrl`; LUN/AUTO.RIA modal helpers, `valuationUpdatedAt` auto-tracking, quick «Оновити ціну» & external links on cards.
+- `src/utils/__tests__/fixesAndValuation.test.ts`: Unit tests for USD loan sanitizer, partial OVDP reinvestment + pool, ICU 2-bucket ledger, LUN/AUTO.RIA helpers.
+- `b:\Finance\fincore_data_v5.json`: Fixed `apt19-01`..`apt19-17` to native USD (`$25 900` / `714 062 ₴`), exact `reinvestedAmountUah` on 7 mixed OVDP purchases, `withdrawnUah: 646.3` (`511 459.08 ₴` own, `43 367.35 ₴` reinv., `0.00 ₴` pool).
 
 ## Next Task Readiness
-- Task 8 complete and verified. Note: Node/npx resides at `C:\Program Files\nodejs` if not in default shell PATH.
+- All 5 bug fixes/improvements verified (`42/42` tests, `npm run build` clean). Note: Node/npx resides at `C:\Program Files\nodejs` if not in default shell PATH.
